@@ -1562,6 +1562,15 @@ Issue IDs are historically stable and intentionally non-contiguous; some IDs wer
   - No in-tree RISC-V LLVM backend, so `clang -c` for RV64 still cannot
     emit code. Guest native compile stays on gcc until a later backend
     import.
+  - Guest `clang --version` (PR #4 dynlink): root cause was dynamic
+    `libstdc++.so` + `R_RISCV_COPY` / dual `empty_rep`. Guest LLVM
+    `external/bsd/llvm/link.mk` now uses `-nodefaultlibs`,
+    `-Wl,-Bstatic -lstdc++ -lgcc`, dynamic `-lc`/`-lm` (no
+    `NEEDED libstdc++.so.6`; ~57MB clang). Do not use
+    `LDSTATIC.clang=-static` (`-dynamic -static` bloat). Guest gate
+    still fails (e.g. PLT/GOT at early crt); rtld text patch needs
+    `VM_MPROTECT` (no libc `mprotect` on MINIX today). Logs under
+    `obj.intrgcc/llvm-local/`.
   - Push `c2e1100aa` (`32482987335` / `32482990730`) still aborted in
     tools with `error: bfd Makefile missing after configure`. The extra
     nbmake `bfd.h` prerequisite ran right after top-level configure,
@@ -2426,3 +2435,67 @@ Milestones / 里程碑:
    常用库：zlib/libarchive/libiconv/ncurses/libutil 可用；需要时补齐网络栈。
 6) Regression & tests: smoke set + POSIX/VM/signals, QEMU automation.  
    回归与测试：smoke 套件 + POSIX/VM/信号测试，QEMU 自动化。
+
+### 86) Measured GAS 0014 PIC/`-march` order fix and main-executable dynamic-break ownership; guest clang `-fsyntax-only` crash / 实测 GAS 0014 修复 PIC 与 `-march` 顺序，动态 break 归属主可执行文件
+- Evidence / 证据:
+  - Original CI run `35967599446` (PR #4, `19c4df8ab`): guest gate
+    passed `clang --version`, then `llvm_syntax`
+    (`/usr/bin/clang -ffreestanding -nostdinc -fsyntax-only /usr/lt.c`)
+    died with `VM: pagefault: SIGSEGV ... bad addr 0x76 ... read` in
+    `libterminfo.so.1`, followed by the crash handler and a `pc=0`
+    double fault. This is the original CI failure, distinct from the
+    local QEMU result below.
+  - Measured assembler behavior: GCC 4.8.5 invokes
+    `as -v --traditional-format -m64 -fpic -march=RV64IMAFD ...`.
+    Before patch `0014`, the `OPTION_MARCH` case fell through to
+    `OPTION_NO_PIC` and cleared PIC, so extern-data references became
+    `R_RISCV_PCREL_HI20` pairs. The `0013` PLT-only change at HEAD
+    does not fix data pairs; the earlier GOT-rewrite/relink-only
+    proposal was a hypothesis, not the cause.
+  - Focused check with the fixed GAS: `GOT_HI20` 3, `PCREL_HI20` 0
+    (log `/var/tmp/minix-boot.5w3h7l/gas-pic-order-fixed-20261204T025441Z.log`).
+- Fix / 修复:
+  - `external/gpl3/binutils/patches/0014-riscv-gas-pic-march.patch`
+    adds `break` after `riscv_set_arch(arg)`; `0013` remains at HEAD.
+  - Reassemble affected PIC objects with the fixed GAS, then relink the
+    DSOs. Relink-only is insufficient.
+  - Dynamic-break ownership: final `libexec/ld.elf_so/rtld.c` sets only
+    `libc.so.12`'s own `_brksize` to the end of the main executable's
+    mapped PT_LOAD extent, after ordinary relocations and before the
+    first COPY relocation or any constructor; it does not apply to
+    every DSO with that name.
+- Local verification / 本地验证 (not a remote CI/full-suite pass):
+  - Branch-built terminfo clang
+    `/var/tmp/minix-guest-clang.nhV9Pq/clang` sha256
+    `6074a023b068165a5f9416b08ec40cd09c3ca659a956f1dfd326f9916459cb55`
+    (`DT_NEEDED libterminfo.so.1`), installed in the image; final loader
+    sha256 `9b1cfe12…` (image and build artifact agree).
+  - Final unchanged guest gate: rc `0`,
+    `passed=1 failed=0 skipped=0`; labels including
+    `llvm_clang_version`, `llvm_syntax`, `llvm_macros` and
+    `llvm_emit_ir` PASS. Log
+    `/var/tmp/minix-boot.5w3h7l/llvm-gate-mainbreak-final.log`; full
+    command in `docs/RISCV64_KERNEL_BUILD_LOG.md` Entry 72. The earlier
+    `llvm-gate-original-...` log predates the final loader.
+  - IR gate policy, not unconditional emission: `llvm_emit_ir` is
+    `|| true` and `llvm_emit_ir_ok` accepts either a non-empty
+    `/usr/lt.ll` or a `target` stderr match. A separate strict guest run
+    of the same emission command required rc `0` and produced nonempty
+    actual 796-byte `final-lt.ll` with target triple
+    `riscv64-elf32-minix` and `define i32 @add`
+    (`qemu-final-ir-flush.log`); do not attribute that strict run or
+    artifact to the permissive gate itself.
+  - Final focused `qemu-mainbreak-final-owners.log`: constructor and
+    executable COPY sentinel for an unrelated same-name DSO
+    (`ctor_copy_small`/`ctor_copy_large` PASS); stock malloc retained
+    32/768 pages including mixed allocation sizes; repeated `setupterm`
+    and normal exits PASS. The earlier `qemu-retain-mainbreak2.log`
+    predates the final loader.
+  - The separate static shell issue (optional `/bin/umount /usr`; static `/bin/sh` at
+    `0xf0000000`) is not an original gate failure. The original
+    runtime fault at `pc=0xef210000` is inside rtld's writable segment;
+    an overwritten callback pointer is not proven.
+- Status / 状态: final local gate PASS with final loader; original CI
+  failure addressed by `0014` plus reassembly/relink; remote CI and
+  full suite not re-run.
+- 结论：最终本地门禁通过；动态 break 由 rtld 将主可执行文件的 PT_LOAD 末址写入 libc.so.12 的 `_brksize`，不是 0013 的 GOT 重写。

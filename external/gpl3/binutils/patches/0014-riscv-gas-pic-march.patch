@@ -1,0 +1,13 @@
+$NetBSD$
+--- a/gas/config/tc-riscv.c
++++ b/gas/config/tc-riscv.c
+@@ -1734,6 +1734,9 @@
+     case OPTION_MARCH:
+       riscv_set_arch(arg);
++      /* GCC passes -fpic before -march; falling through to
++	 OPTION_NO_PIC silently turned PIC objects into PCREL pairs.  */
++      break;
+ 
+     case OPTION_NO_PIC:
+       riscv_opts.pic = FALSE;
+       break;

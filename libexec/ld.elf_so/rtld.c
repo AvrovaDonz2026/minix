@@ -746,6 +746,28 @@ _rtld(Elf_Addr *sp, Elf_Addr relocbase)
 	if (_rtld_relocate_objects(_rtld_objmain, bind_now) == -1)
 		_rtld_die();
 
+#if defined(__minix) && defined(__riscv)
+	/*
+	 * libc.so.12 initializes _brksize with .quad _end.  In a shared
+	 * libc this resolves inside the DSO, but brk grows the executable.
+	 * Set libc's word before COPY relocations and any constructors.
+	 */
+	for (obj = _rtld_objmain->next; obj != NULL; obj = obj->next) {
+		const Elf_Sym *def;
+		char **brksize;
+
+		if (!_rtld_object_match_name(obj, "libc.so.12"))
+			continue;
+		def = _rtld_symlook_obj("_brksize", _rtld_elf_hash("_brksize"),
+		    obj, 0, NULL);
+		if (def != NULL) {
+			brksize = (char **)(obj->relocbase + def->st_value);
+			*brksize = _rtld_objmain->mapbase + _rtld_objmain->mapsize;
+		}
+		break;
+	}
+#endif
+
 	dbg(("doing copy relocations"));
 	if (_rtld_do_copy_relocations(_rtld_objmain) == -1)
 		_rtld_die();

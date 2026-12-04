@@ -2704,3 +2704,88 @@ DIST_JOBS=$(nproc) ./scripts/build-riscv64-llvm-local.sh verify
 **CI follow-up / CI**:
 - PR #4 fixes: i386 `build-i386-local.sh` RETURN trap quoting; VFS/PM `m7p3` ps_str assignments (pushed `2b54fcad6`).
 
+
+### Entry 72 — Guest clang gate SIGSEGV: measured GAS 0014 PIC/`-march` order fix and dynamic-break ownership (2026-12-03; updated 2026-12-04) / 来宾 clang 门禁 SIGSEGV：实测 GAS 0014 修复 PIC/`-march` 顺序与动态 break 归属（2026-12-03；2026-12-04 更新）
+**Workspace / 工作区**: `/home/donz/minix` (branch `cursor/dynlink-guest-patches-cda5`)
+**Target / 目标**: original CI run `35967599446` (`19c4df8ab`) failure and local branch-image reproduction
+
+**Analysis / 分析**:
+- Original CI run `35967599446` failed `llvm_syntax`
+  (`/usr/bin/clang -ffreestanding -nostdinc -fsyntax-only /usr/lt.c`)
+  with `VM: pagefault: SIGSEGV ... bad addr 0x76 ... read` in
+  `libterminfo.so.1`, then the clang crash handler and `pc=0` double
+  fault. This is the original CI failure, not a local QEMU result.
+- Measured cause: GCC 4.8.5 invokes GAS as
+  `as -v --traditional-format -m64 -fpic -march=RV64IMAFD ...`.
+  Before `0014`, `OPTION_MARCH` fell through to `OPTION_NO_PIC`,
+  cleared PIC, and emitted `R_RISCV_PCREL_HI20` pairs for extern data.
+  `0013` at HEAD remains the PLT-only change and is not the fix; the
+  earlier GOT-rewrite/relink-only proposal was a hypothesis.
+- Dynamic-break ownership: final `libexec/ld.elf_so/rtld.c` sets only
+  `libc.so.12`'s own `_brksize` to the end of the main executable's
+  mapped PT_LOAD extent, after ordinary relocations and before the
+  first COPY relocation or any constructor; it does not apply to every
+  DSO with that name.
+
+**Fix / 修复**:
+- `external/gpl3/binutils/patches/0014-riscv-gas-pic-march.patch`
+  adds `break` after `riscv_set_arch(arg)`; `0013` stays at HEAD.
+- Reassemble affected PIC objects with the fixed GAS, then relink the
+  DSOs; relinking alone does not fix objects assembled under the old
+  behavior.
+- Stock `libc` malloc restored; terminfo path kept live.
+
+**Verification / 验证** (final local branch image; no remote CI or
+full-suite pass claim):
+- Branch-built terminfo clang
+  `/var/tmp/minix-guest-clang.nhV9Pq/clang` sha256
+  `6074a023b068165a5f9416b08ec40cd09c3ca659a956f1dfd326f9916459cb55`
+  (`DT_NEEDED libterminfo.so.1`), installed in the image; final loader
+  sha256 `9b1cfe12…` (image and build artifact agree).
+- Final unchanged guest gate:
+  ```
+  ./minix/tests/riscv64/llvm_toolchain_gate.sh --mode guest --require guest \
+    --destdir /var/tmp/minix-boot.5w3h7l/boot \
+    --kernel /var/tmp/minix-boot.5w3h7l/obj/minix/kernel/kernel \
+    --disk-image /var/tmp/minix-boot.5w3h7l/release.img \
+    --timeout 240 --cmd-timeout 120
+  ```
+  -> rc `0`, `passed=1 failed=0 skipped=0`; labels including
+  `llvm_clang_version`, `llvm_syntax`, `llvm_macros` and
+  `llvm_emit_ir` PASS. Log
+  `/var/tmp/minix-boot.5w3h7l/llvm-gate-mainbreak-final.log`. The
+  earlier `llvm-gate-original-20261204T025337Z.log` predates the final
+  loader.
+- GAS order check (host, unchanged assembler): `as ... -m64 -fpic
+  -march=RV64IMAFD`; `GOT_HI20` 3, `PCREL_HI20` 0; log
+  `/var/tmp/minix-boot.5w3h7l/gas-pic-order-fixed-20261204T025441Z.log`.
+- IR is gate policy, not unconditional emission: `llvm_emit_ir` is
+  `|| true` and `llvm_emit_ir_ok` accepts either a non-empty
+  `/usr/lt.ll` or a `target` stderr match. A separate strict guest run
+  of the same emission command required rc `0` and produced nonempty
+  actual 796-byte `final-lt.ll` with target triple
+  `riscv64-elf32-minix` and `define i32 @add`
+  (`qemu-final-ir-flush.log`); do not attribute that strict run or
+  artifact to the permissive gate itself.
+- Final focused `qemu-mainbreak-final-owners.log`: constructor and
+  executable COPY sentinel for an unrelated same-name DSO
+  (`ctor_copy_small`/`ctor_copy_large` PASS); stock malloc retained
+  32/768 pages including mixed allocation sizes; repeated `setupterm`
+  and normal exits PASS. The earlier `qemu-retain-mainbreak2.log`
+  predates the final loader.
+- The separate static shell issue (optional `/bin/umount /usr`; static `/bin/sh` at
+  `0xf0000000`) is not an original gate failure. The original runtime
+  fault at `pc=0xef210000` falls inside rtld's writable segment; an
+  overwritten callback pointer is not proven.
+
+**Evidence / 证据**:
+- `issue.md` `#86`
+- Final logs: `llvm-gate-mainbreak-final.log`,
+  `qemu-mainbreak-final-owners.log`, `qemu-final-ir-flush.log` and
+  `final-lt.ll` under `/var/tmp/minix-boot.5w3h7l/` and
+  `/var/tmp/minix-riscv-pic.G1ZFV2/`
+- Host check: `gas-pic-order-fixed-20261204T025441Z.log`
+- Earlier logs, chronology only: `llvm-gate-original-20261204T025337Z.log`,
+  `qemu-retain-mainbreak2.log`
+- `external/gpl3/binutils/patches/0014-riscv-gas-pic-march.patch`;
+  `0013` unchanged at HEAD

@@ -1,9 +1,9 @@
 # MINIX RISC-V 64-bit Port Status / MINIX RISC-V 64 位移植状态
 
-**Date / 日期**: 2026-09-17  
-**Version / 版本**: 1.55 (CI IPC/trap fixes + local gate matrix)
+**Date / 日期**: 2026-12-04
+**Version / 版本**: 1.58 (GAS 0014 PIC/`-march` order fix and final dynamic-break loader; details in `#86` / `docs/RISCV64_KERNEL_BUILD_LOG.md` Entry 72)
 **Status / 状态**: Phase 2 stabilization — boots to shell; P0 closed and key P1 hygiene fixes landed
-**Progress / 进度**: ~82% (host/destdir LLVM gates PASS; guest `clang --version` FAIL — root cause `libstdc++` `empty_rep` COPY/dual-address; fix path: `external/bsd/llvm/link.mk` `-Wl,-Bstatic -lstdc++` drops COPY, avoid `LDSTATIC.clang=-static` merge (`-dynamic -static` ~57MB breaks `mkdisk` staging → guest rc=127); rtld text patch blocked — no `mprotect` on MINIX VM; see PR #4)
+**Progress / 进度**: ~82% (host/destdir LLVM gates PASS; branch-built terminfo clang `6074a023…` passes the final unchanged guest gate on loader `9b1cfe12…` (rc 0, `llvm-gate-mainbreak-final.log`); original CI run `35967599446` remains the observed CI failure; no remote CI/full-suite pass claim. Root cause/fix, dynamic-break ownership, IR and probe evidence: `#86` / Entry 72.)
 
 ## Summary / 摘要
 

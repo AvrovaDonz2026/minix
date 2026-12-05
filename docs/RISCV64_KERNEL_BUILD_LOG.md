@@ -2789,3 +2789,12 @@ full-suite pass claim):
   `qemu-retain-mainbreak2.log`
 - `external/gpl3/binutils/patches/0014-riscv-gas-pic-march.patch`;
   `0013` unchanged at HEAD
+
+**Remote validation / 远端验证**:
+- PR #4 head `342c21ee0`; run `47262423603`
+  (`riscv64-packaging-llvm`, `pull_request`), job `144804853926`
+  (`build-llvm`) **success**.
+- `Full riscv64 test suite (blocking)` **success**
+  (`05:26:11Z`–`05:36:47Z`, 10m36s), superseding the historical
+  `35967599446` guest `llvm_syntax` failure; no failed step.
+- https://github.com/AvrovaDonz2026/minix/actions/runs/47262423603

@@ -1,9 +1,9 @@
 # MINIX RISC-V 64-bit Port Status / MINIX RISC-V 64 位移植状态
 
 **Date / 日期**: 2026-12-04
-**Version / 版本**: 1.58 (GAS 0014 PIC/`-march` order fix and final dynamic-break loader; details in `#86` / `docs/RISCV64_KERNEL_BUILD_LOG.md` Entry 72)
+**Version / 版本**: 1.59 (PR #4 head `342c21ee0`, [run 47262423603](https://github.com/AvrovaDonz2026/minix/actions/runs/47262423603) green incl blocking full suite; GAS 0014 PIC/`-march` and final dynamic-break loader; details in `#86` / `docs/RISCV64_KERNEL_BUILD_LOG.md` Entry 72)
 **Status / 状态**: Phase 2 stabilization — boots to shell; P0 closed and key P1 hygiene fixes landed
-**Progress / 进度**: ~82% (host/destdir LLVM gates PASS; branch-built terminfo clang `6074a023…` passes the final unchanged guest gate on loader `9b1cfe12…` (rc 0, `llvm-gate-mainbreak-final.log`); original CI run `35967599446` remains the observed CI failure; no remote CI/full-suite pass claim. Root cause/fix, dynamic-break ownership, IR and probe evidence: `#86` / Entry 72.)
+**Progress / 进度**: ~82% (host/destdir LLVM gates PASS; branch-built terminfo clang `6074a023…` passes the final unchanged guest gate on loader `9b1cfe12…` (rc 0, `llvm-gate-mainbreak-final.log`). PR #4 head `342c21ee0` [run `47262423603`](https://github.com/AvrovaDonz2026/minix/actions/runs/47262423603) completed **success**, including `Full riscv64 test suite (blocking)` success (10m36s); historical `35967599446` guest `llvm_syntax` failure superseded. Root cause/fix, dynamic-break ownership, IR and probe evidence: `#86` / Entry 72.)
 
 ## Summary / 摘要
 

@@ -2496,6 +2496,7 @@ Milestones / 里程碑:
     runtime fault at `pc=0xef210000` is inside rtld's writable segment;
     an overwritten callback pointer is not proven.
 - Status / 状态: final local gate PASS with final loader; original CI
-  failure addressed by `0014` plus reassembly/relink; remote CI and
-  full suite not re-run.
+  failure addressed by `0014` plus reassembly/relink; remote validation
+  PASSed in PR #4 run `47262423603` (`Full riscv64 test suite (blocking)`
+  success); see Entry 72.
 - 结论：最终本地门禁通过；动态 break 由 rtld 将主可执行文件的 PT_LOAD 末址写入 libc.so.12 的 `_brksize`，不是 0013 的 GOT 重写。

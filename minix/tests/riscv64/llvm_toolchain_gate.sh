@@ -686,7 +686,7 @@ run_guest_layer() {
   log "guest destdir: $root"
   log "guest disk: $disk"
 
-  # /usr must be writable for generated guest files (lt.c/lt.ll/lt_hi);
+  # /usr must be writable for writing fresh IR (lt.c/lt.ll);
   # the existing prepare_usr_mount* sequence mounts a writable /usr.  Clear
   # stale outputs before emitting so old files can never satisfy checks; a
   # failed redirect/report then fails its own step with no extra probes.
@@ -712,7 +712,8 @@ run_guest_layer() {
   #   1) modern TOOLDIR clang --sysroot="$root" -c  -> .o (real clang 18)
   #   2) unchanged MINIX GNU gcc --sysroot="$root" -march=RV64IMAFD
   #      -mcmodel=medany -s links that same .o -> dynamic MINIX ELF
-  #   3) uudecode payload into /usr/lt_hi and execute in this same boot
+  #   3) modern host compile/link payload runs in this guest boot from a
+  #      temporary /usr dir (transferred, executed, then removed)
   if [ "${LLVM_GATE_CROSS_RUN:-0}" = "1" ]; then
     local cross_tooldir cross_clang cross_gcc cross_src cross_elf payload_b64
     cross_tooldir="$(detect_tooldir || true)"

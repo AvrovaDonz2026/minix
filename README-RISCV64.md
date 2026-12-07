@@ -860,23 +860,18 @@ LLVM_GATE_CROSS_RUN=1 ./minix/tests/riscv64/run_tests.sh llvm
 ```
 
 说明 / Notes:
-- Host 层检查 clang 3.6、`nbllvm-tblgen` / `nbclang-tblgen`、
-  `__riscv` / `__riscv_xlen 64` / `__minix`，以及 `clang -c`
-  不得产出 RISC-V 对象。
-- DESTDIR 层还拒绝 libc++ `__mutex_base`（riscv64 必须
-  `MKLIBCXX=no`，见 `issue.md` `#46`）。
-- Host 层还检查前端/宏与目标检查：现代 LLVM 必须产出真实
-  RISC-V `.o`；LLVM 3.6.1 没有 RISC-V 后端，只允许前端/IR。
-- Guest 层需要 `--disk-image`，在 QEMU 里跑 `clang --version`、
-  `-fsyntax-only` 与 `-emit-llvm`（新的 IR；目标后端错误不再被接受
-  为通过）。
-- LLVM packaging 还在真实 QEMU 启动里跑 hosted 交叉链路
-  （`LLVM_GATE_CROSS_RUN=1`）：Clang 18 编译对象（`-c`，检查
-  `strtod`/`strtold` ABI），未改动的 MINIX GNU gcc（`-s`）链接成
-  guest 可执行文件，经 base64/uudecode 传输后运行；真实退出码与
-  输出即结果，失败一律 log_fail，不降级不跳过。这里的链接用宿主
-  GNU GCC driver（`riscv64-elf32-minix-gcc`），不是 guest 内的
-  `/usr/bin/cc`（保持 GCC）。host-only 门禁不证明 QEMU 传输。
+- Host 层检查 clang/TableGen、前端/IR/宏（`__riscv` / `__riscv_xlen 64` /
+  `__minix`）：LLVM 18 必须产出真实 RISC-V `.o`；legacy 3.6.1 无该后端，仅覆盖
+  前端/IR。
+- DESTDIR 层还拒绝 libc++ `__mutex_base`（riscv64 必须 `MKLIBCXX=no`，
+  见 `issue.md` `#46`）。
+- Guest 层需要 `--disk-image`，在 QEMU 里跑 `clang --version`、`-fsyntax-only`
+  与 `-emit-llvm`（新鲜 IR；目标后端错误不再被接受为通过）。
+- LLVM packaging 在真实 QEMU 启动里验证 hosted 交叉链路
+  （`LLVM_GATE_CROSS_RUN=1`）：Clang 18 `-c` 产出对象 -> 宿主 MINIX GCC/GNU ld
+  链接同一对象 -> QEMU 执行；probe 校验 `strtod`/`strtold` 与零退出码，仅检查
+  stdout 非空（不检查精确输出）。链接用宿主 GNU GCC driver
+  （`riscv64-elf32-minix-gcc`），不是 guest 内 `/usr/bin/cc`。
 - 详见 `issue.md` `#42`。
 
 ### Modern CMake LLVM (RV64 host cross) / 现代 CMake LLVM（RV64 宿主交叉）
@@ -884,10 +879,9 @@ LLVM_GATE_CROSS_RUN=1 ./minix/tests/riscv64/run_tests.sh llvm
 `MKLLVM_CMAKE=yes`（riscv64 默认）用 CMake 构建 LLVM 18.1.8 host 交叉
 编译器，安装在 `$TOOLDIR/bin/riscv64-elf32-minix-clang{,++,-cpp}`。
 它是宿主交叉编译器：编译（`-c` / 汇编 / `-emit-llvm`）使用 clang 18
-RISC-V codegen backend；`/usr/bin/cc` 与链接仍然使用 native GCC 4.8.5
-与 GNU binutils（`${triple}-ld` 保持 GNU ld，未被 LLD 覆盖；LLD 只在
-`${triple}-ld.lld` 别名下提供）。3.6.1 guest clang（`MKLLVM_CMAKE=no`
-路径）只做语法/IR，不受影响。
+RISC-V codegen backend；链接使用宿主 MINIX 交叉 GCC/GNU ld（`${triple}-ld`
+保持 GNU ld，未被 LLD 覆盖；LLD 只在 `${triple}-ld.lld` 别名下提供），
+不是 guest `/usr/bin/cc`。guest Clang 3.6.1 只做语法/IR，不受影响。
 
 支持的 hosted C 两步流程（`llvm_toolchain_gate.sh` `--mode guest`
 加 `LLVM_GATE_CROSS_RUN=1` 在真实 QEMU 启动里验证；不宣称 native
@@ -909,13 +903,8 @@ clang hosted 链接）：
 
 - 仅在显式 `--sysroot` 指向 MINIX root 时注入 `-iwithsysroot /usr/include`；
   `-nostdinc` / `-nostdlibinc` 会禁用注入，保持无宿主头泄漏。
-- 长双精度与 GCC 一致（`-mlong-double-64`），`%Lf` / `strtold` 可链接。
-- 链接后的 `hello` 为动态 ELF（PT_INTERP `/usr/libexec/ld.elf_so`），
-  可直接放到 MINIX 磁盘 `/usr/bin` 下执行。
+- 长双精度与 GCC 一致（`-mlong-double-64`，64-bit long double ABI）。
 - 链接输出为动态 MINIX ELF（PT_INTERP `/usr/libexec/ld.elf_so`）。
-- 宿主 wrapper ABI 与 GCC 配对按 `llvm_toolchain_gate.sh`
-  `--mode guest` + `LLVM_GATE_CROSS_RUN=1` 的方式验证：host 编译
-  `.o`、GNU gcc 链接、base64/uudecode 传输后在真实 QEMU 启动里执行。
 
 2026-02-20 关键修复记录 / 2026-02-20 Key Fix Record:
 - 修复 `minix/servers/vm/alloc.c` 中 RV64 `NO_MEM` 哨兵宽度/符号扩展问题，

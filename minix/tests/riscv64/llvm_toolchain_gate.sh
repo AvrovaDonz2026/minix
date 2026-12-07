@@ -11,7 +11,11 @@
 #   destdir  guest clang ELF payload; /usr/bin/cc stays gcc;
 #            libc++ must not install __mutex_base over libstdc++;
 #            clang embeds static libstdc++/libgcc (no NEEDED libstdc++.so)
-#   guest    QEMU: clang --version, -dM, -emit-llvm; LLVM 18+ also tests -c
+#   guest    QEMU: clang --version, -dM, -emit-llvm; LLVM 18+ also tests -c.
+#            LLVM_GATE_CROSS_RUN=1 adds the real hosted chain here: host
+#            LLVM 18/clang object -> MINIX GNU gcc/GNU ld link -> base64
+#            transport -> uudecode install -> run on this same boot
+#            (guest LLVM 3.6.1 stays syntax/IR only: no RISC-V backend).
 #
 # Exit codes:
 #   0 = pass
@@ -297,22 +301,19 @@ run_host_target_checks() {
   fi
 
   ir="${tmp}/${label}-add.ll"
-  if "$clang" -target "$target" -ffreestanding -nostdinc \
-      -emit-llvm -S -x c "$src" -o "$ir" 2>"${tmp}/${label}-ir.err"; then
-    if grep -Eq 'define[[:space:]].*@add' "$ir"; then
-      log_pass "${label}: clang -emit-llvm -S (C IR)"
-    else
-      log_fail "${label}: clang -emit-llvm produced IR without @add"
-      head -n 40 "$ir" >&2 || true
-    fi
+  set +e
+  "$clang" -target "$target" -ffreestanding -nostdinc \
+      -emit-llvm -S -x c "$src" -o "$ir" 2>"${tmp}/${label}-ir.err"
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] && grep -Eq 'define[[:space:]].*@add' "$ir"; then
+    log_pass "${label}: clang -emit-llvm -S (C IR)"
+  elif [ "$rc" -eq 0 ]; then
+    log_fail "${label}: clang -emit-llvm produced IR without @add"
+    head -n 40 "$ir" >&2 || true
   else
-    if grep -Eqi 'no available targets|unable to create target|cannot be turned into an executable' \
-         "${tmp}/${label}-ir.err"; then
-      log_pass "${label}: clang -emit-llvm skipped (no backend, expected)"
-    else
-      log_fail "${label}: clang -emit-llvm -S"
-      cat "${tmp}/${label}-ir.err" >&2 || true
-    fi
+    log_fail "${label}: clang -emit-llvm -S failed (legacy 3.6.1: IR only, no skip)"
+    cat "${tmp}/${label}-ir.err" >&2 || true
   fi
 
   cxxir="${tmp}/${label}-add.ll.cpp"
@@ -685,6 +686,109 @@ run_guest_layer() {
   log "guest destdir: $root"
   log "guest disk: $disk"
 
+  # /usr must be writable for generated guest files (lt.c/lt.ll/lt_hi);
+  # the existing prepare_usr_mount* sequence mounts a writable /usr.  Clear
+  # stale outputs before emitting so old files can never satisfy checks; a
+  # failed redirect/report then fails its own step with no extra probes.
+  local guest_cmds=(
+    'prepare_usr_umount=/bin/umount /usr >/dev/null 2>&1 || true'
+    'prepare_usr_mount_stage1=[ -x /usr/bin/clang ] || /bin/mount -t ext2 /dev/c0d0p2 /usr'
+    'prepare_usr_mount_stage2=[ -x /usr/bin/clang ] || /bin/mount -t ext2 /dev/c0d1p2 /usr || true'
+    'prepare_usr_check=/bin/mount | /bin/grep /usr >/dev/null || (/bin/mount; false)'
+    'llvm_clang_detect=test -x /usr/bin/clang'
+    'llvm_clangxx_detect=test -e /usr/bin/clang++'
+    'llvm_clang_version=/usr/bin/clang --version >/usr/lt_ver.txt && test -s /usr/lt_ver.txt'
+    'llvm_cc_is_gcc=test -x /usr/bin/gcc || test -x /usr/bin/cc'
+    'llvm_src_prep=: >/usr/lt.ll && : >/usr/lt_ir.err && printf "int add(int a,int b){return a+b;}\n" >/usr/lt.c'
+    'llvm_syntax=/usr/bin/clang -ffreestanding -nostdinc -fsyntax-only /usr/lt.c'
+    'llvm_macros=/usr/bin/clang -ffreestanding -nostdinc -dM -E -x c /dev/null >/usr/lt_m.h'
+    'llvm_macros_riscv=grep __riscv /usr/lt_m.h >/dev/null'
+    'llvm_emit_ir=/usr/bin/clang -ffreestanding -nostdinc -emit-llvm -S /usr/lt.c -o /usr/lt.ll'
+    'llvm_emit_ir_ok=grep -Eq "define[[:space:]].*@add" /usr/lt.ll'
+  )
+
+  # Opt-in LLVM_GATE_CROSS_RUN=1: run the real host cross toolchain here
+  # (NOT the guest 3.6.1 clang, which has no RISC-V backend):
+  #   1) modern TOOLDIR clang --sysroot="$root" -c  -> .o (real clang 18)
+  #   2) unchanged MINIX GNU gcc --sysroot="$root" -march=RV64IMAFD
+  #      -mcmodel=medany -s links that same .o -> dynamic MINIX ELF
+  #   3) uudecode payload into /usr/lt_hi and execute in this same boot
+  if [ "${LLVM_GATE_CROSS_RUN:-0}" = "1" ]; then
+    local cross_tooldir cross_clang cross_gcc cross_src cross_elf payload_b64
+    cross_tooldir="$(detect_tooldir || true)"
+    cross_clang="$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-clang || true)"
+    cross_gcc="$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-gcc || true)"
+    if [ ! -x "$cross_clang" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: missing riscv64-elf32-minix-clang under ${cross_tooldir:-no TOOLDIR}/bin"
+      return 0
+    fi
+    if [ ! -x "$cross_gcc" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: missing riscv64-elf32-minix-gcc under ${cross_tooldir:-no TOOLDIR}/bin"
+      return 0
+    fi
+
+    if ! cross_src="$(mktemp -d "${TMPDIR:-/tmp}/llvm-gate-cross.XXXXXX")"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: mktemp failed"
+      return 0
+    fi
+    trap 'rm -rf "$cross_src"; trap - RETURN' RETURN
+    cat >"$cross_src/lt.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+  if (argc != 3 || strtod(argv[1], NULL) != 1.25 || strtold(argv[2], NULL) != 3.5L)
+    return 1;
+  return puts("clang-hello: libc ABI OK") < 0;
+}
+EOF
+    if ! "$cross_clang" --sysroot="$root" -c "$cross_src/lt.c" \
+        -o "$cross_src/lt.o" 2>"$cross_src/lt.err"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: host clang -c failed"
+      sed -n '1,20p' "$cross_src/lt.err" >&2 || true
+      return 0
+    fi
+    if ! "$cross_gcc" --sysroot="$root" -march=RV64IMAFD -mcmodel=medany -s \
+        "$cross_src/lt.o" -o "$cross_src/clang-hello" \
+        2>"$cross_src/lt_link.err"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: MINIX gcc link failed"
+      sed -n '1,20p' "$cross_src/lt_link.err" >&2 || true
+      return 0
+    fi
+    cross_elf="$cross_src/clang-hello"
+    if [ ! -s "$cross_elf" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: linked ELF missing/empty"
+      return 0
+    fi
+
+    if ! payload_b64="$(base64 -w 76 "$cross_elf")"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: base64 encode failed"
+      return 0
+    fi
+
+    local part=0
+    guest_cmds+=(
+      'llvm_cross_stage=cross_dir=$(/usr/bin/mktemp -d /usr/llvm-cross.XXXXXX)'
+      'llvm_cross_header=printf "%s\n" "begin-base64 700 clang-hello" >"$cross_dir/payload"'
+    )
+    while IFS= read -r line; do
+      part=$((part + 1))
+      guest_cmds+=("llvm_cross_payload_${part}=printf '%s\\n' '$line' >>\"\$cross_dir/payload\"")
+    done <<<"$payload_b64"
+    guest_cmds+=(
+      'llvm_cross_decode=printf "%s\n" "====" >>"$cross_dir/payload" && /usr/bin/uudecode -o "$cross_dir/probe" "$cross_dir/payload"'
+      'llvm_cross_install=/usr/bin/install -m 700 "$cross_dir/probe" "$cross_dir/clang-hello"'
+      'llvm_cross_run="$cross_dir/clang-hello" 1.25 3.5 >"$cross_dir/marker" && test -s "$cross_dir/marker"'
+      'llvm_cross_cleanup=(cd /usr && /usr/bin/find "${cross_dir##*/}" -delete && test ! -e "${cross_dir##*/}")'
+    )
+  fi
+
+  # "${probe_args[@]}" (not an unquoted expansion) keeps whole NAME=COMMAND
+  # options with spaces and embedded newlines intact for python argparse.
+  local probe_args=()
+  local c
+  for c in "${guest_cmds[@]}"; do
+    probe_args+=(--cmd "$c")
+  done
   if python3 "$RUNTIME_PROBE" \
     --qemu-script "$QEMU_SCRIPT" \
     --kernel "$kern" \
@@ -694,20 +798,7 @@ run_guest_layer() {
     --cmd-timeout "$CMD_TIMEOUT" \
     --require-disk-node \
     --only-custom-cmds \
-    --cmd 'prepare_usr_umount=/bin/umount /usr >/dev/null 2>&1 || true' \
-    --cmd 'prepare_usr_mount_stage1=[ -x /usr/bin/clang ] || /bin/mount -t ext2 /dev/c0d0p2 /usr' \
-    --cmd 'prepare_usr_mount_stage2=[ -x /usr/bin/clang ] || /bin/mount -t ext2 /dev/c0d1p2 /usr || true' \
-    --cmd 'prepare_usr_check=/bin/mount | /bin/grep /usr >/dev/null || (/bin/mount; false)' \
-    --cmd 'llvm_clang_detect=test -x /usr/bin/clang' \
-    --cmd 'llvm_clangxx_detect=test -e /usr/bin/clang++' \
-    --cmd 'llvm_clang_version=/usr/bin/clang --version >/usr/lt_ver.txt && test -s /usr/lt_ver.txt' \
-    --cmd 'llvm_cc_is_gcc=test -x /usr/bin/gcc || test -x /usr/bin/cc' \
-    --cmd 'llvm_src_prep=printf "int add(int a,int b){return a+b;}\n" >/usr/lt.c' \
-    --cmd 'llvm_syntax=/usr/bin/clang -ffreestanding -nostdinc -fsyntax-only /usr/lt.c' \
-    --cmd 'llvm_macros=/usr/bin/clang -ffreestanding -nostdinc -dM -E -x c /dev/null >/usr/lt_m.h' \
-    --cmd 'llvm_macros_riscv=grep __riscv /usr/lt_m.h >/dev/null' \
-    --cmd 'llvm_emit_ir=/usr/bin/clang -ffreestanding -nostdinc -emit-llvm -S /usr/lt.c -o /usr/lt.ll >/usr/lt_ir.err 2>&1 || true' \
-    --cmd 'llvm_emit_ir_ok=test -s /usr/lt.ll || grep -Ei "target" /usr/lt_ir.err >/dev/null'; then
+    "${probe_args[@]}" ; then
     log_pass "guest clang QEMU smoke"
   else
     rc=$?

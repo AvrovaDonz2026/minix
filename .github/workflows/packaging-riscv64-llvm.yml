@@ -794,6 +794,12 @@ jobs:
           export NATIVE_GATE_TIMEOUT=300
           export NATIVE_GATE_CMD_TIMEOUT=180
           export LLVM_GATE_REQUIRE=all
+          # Real host cross run: TOOLDIR clang --sysroot="$DESTDIR" -c +
+          # unchanged MINIX GNU gcc -s link + uudecode install and guest
+          # execution in the same QEMU boot (not the 3.6.1 guest clang).
+          # Fails the lane when the host clang/GNU gcc payload or the
+          # guest run is missing; assertions live in llvm_toolchain_gate.sh.
+          export LLVM_GATE_CROSS_RUN=1
           echo "[full-suite] TOOLDIR=${TOOLDIR}"
           run_case() {
             local name="$1"
@@ -915,7 +921,7 @@ jobs:
             echo ""
             echo "### Full Test Suite (blocking)"
             echo "- Runner sequence: \`llvm -> build -> user -> native -> kernel -> gate(timeout 900s)\`"
-            echo "- Environment: \`SMOKE_DD_UNSAFE=1 SMOKE_ROUNDS=1 LLVM_GATE_REQUIRE=all\`"
+            echo "- Environment: \`SMOKE_DD_UNSAFE=1 SMOKE_ROUNDS=1 LLVM_GATE_REQUIRE=all LLVM_GATE_CROSS_RUN=1\`"
             echo "- Suite rc: \`${suite_rc}\`"
             echo "- Logs: artifact \`riscv64-llvm-full-suite-log-${{ steps.meta.outputs.llvm_stamp }}-${{ steps.meta.outputs.short_sha }}\`"
           } >> "${GITHUB_STEP_SUMMARY}"

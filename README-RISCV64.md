@@ -854,6 +854,9 @@ codegen backend。
 
 # LLVM packaging full suite 使用强制模式
 LLVM_GATE_REQUIRE=all ./minix/tests/riscv64/run_tests.sh llvm
+
+# 可选 guest 交叉验证（宿主 clang -c + GNU gcc 链接 + QEMU 执行）
+LLVM_GATE_CROSS_RUN=1 ./minix/tests/riscv64/run_tests.sh llvm
 ```
 
 说明 / Notes:
@@ -862,9 +865,57 @@ LLVM_GATE_REQUIRE=all ./minix/tests/riscv64/run_tests.sh llvm
   不得产出 RISC-V 对象。
 - DESTDIR 层还拒绝 libc++ `__mutex_base`（riscv64 必须
   `MKLIBCXX=no`，见 `issue.md` `#46`）。
+- Host 层还检查前端/宏与目标检查：现代 LLVM 必须产出真实
+  RISC-V `.o`；LLVM 3.6.1 没有 RISC-V 后端，只允许前端/IR。
 - Guest 层需要 `--disk-image`，在 QEMU 里跑 `clang --version`、
-  `-fsyntax-only` 与 `-emit-llvm`。
+  `-fsyntax-only` 与 `-emit-llvm`（新的 IR；目标后端错误不再被接受
+  为通过）。
+- LLVM packaging 还在真实 QEMU 启动里跑 hosted 交叉链路
+  （`LLVM_GATE_CROSS_RUN=1`）：Clang 18 编译对象（`-c`，检查
+  `strtod`/`strtold` ABI），未改动的 MINIX GNU gcc（`-s`）链接成
+  guest 可执行文件，经 base64/uudecode 传输后运行；真实退出码与
+  输出即结果，失败一律 log_fail，不降级不跳过。这里的链接用宿主
+  GNU GCC driver（`riscv64-elf32-minix-gcc`），不是 guest 内的
+  `/usr/bin/cc`（保持 GCC）。host-only 门禁不证明 QEMU 传输。
 - 详见 `issue.md` `#42`。
+
+### Modern CMake LLVM (RV64 host cross) / 现代 CMake LLVM（RV64 宿主交叉）
+
+`MKLLVM_CMAKE=yes`（riscv64 默认）用 CMake 构建 LLVM 18.1.8 host 交叉
+编译器，安装在 `$TOOLDIR/bin/riscv64-elf32-minix-clang{,++,-cpp}`。
+它是宿主交叉编译器：编译（`-c` / 汇编 / `-emit-llvm`）使用 clang 18
+RISC-V codegen backend；`/usr/bin/cc` 与链接仍然使用 native GCC 4.8.5
+与 GNU binutils（`${triple}-ld` 保持 GNU ld，未被 LLD 覆盖；LLD 只在
+`${triple}-ld.lld` 别名下提供）。3.6.1 guest clang（`MKLLVM_CMAKE=no`
+路径）只做语法/IR，不受影响。
+
+支持的 hosted C 两步流程（`llvm_toolchain_gate.sh` `--mode guest`
+加 `LLVM_GATE_CROSS_RUN=1` 在真实 QEMU 启动里验证；不宣称 native
+clang hosted 链接）：
+
+```bash
+# 假设 TOOLDIR 已设为真实 tooldir 目录，DESTDIR 是完整的
+# destdir.evbriscv64（包含 usr/include 与 usr/lib）。
+# 1) 编译：modern clang（riscv64 wrapper 默认带
+#    -march=rv64imafd -mabi=lp64d -mcmodel=medany -Xclang -mlong-double-64）
+"$TOOLDIR/bin/riscv64-elf32-minix-clang" --sysroot="$DESTDIR" \
+  -c hello.c -o hello.o
+
+# 2) 链接：真实 MINIX GCC driver（crt0/crti/crtbegin/crtend/crtn、
+#    -L<sysroot>/usr/lib、GNU ld）
+"$TOOLDIR/bin/riscv64-elf32-minix-gcc" --sysroot="$DESTDIR" \
+  -march=RV64IMAFD -mcmodel=medany -s hello.o -o hello
+```
+
+- 仅在显式 `--sysroot` 指向 MINIX root 时注入 `-iwithsysroot /usr/include`；
+  `-nostdinc` / `-nostdlibinc` 会禁用注入，保持无宿主头泄漏。
+- 长双精度与 GCC 一致（`-mlong-double-64`），`%Lf` / `strtold` 可链接。
+- 链接后的 `hello` 为动态 ELF（PT_INTERP `/usr/libexec/ld.elf_so`），
+  可直接放到 MINIX 磁盘 `/usr/bin` 下执行。
+- 链接输出为动态 MINIX ELF（PT_INTERP `/usr/libexec/ld.elf_so`）。
+- 宿主 wrapper ABI 与 GCC 配对按 `llvm_toolchain_gate.sh`
+  `--mode guest` + `LLVM_GATE_CROSS_RUN=1` 的方式验证：host 编译
+  `.o`、GNU gcc 链接、base64/uudecode 传输后在真实 QEMU 启动里执行。
 
 2026-02-20 关键修复记录 / 2026-02-20 Key Fix Record:
 - 修复 `minix/servers/vm/alloc.c` 中 RV64 `NO_MEM` 哨兵宽度/符号扩展问题，

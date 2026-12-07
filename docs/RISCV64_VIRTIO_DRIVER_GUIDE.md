@@ -11,8 +11,8 @@ debugging, and acceptance.
 
 ## Document Info / 文档信息
 
-- Version / 版本: `1.4`
-- Last updated / 最后更新: `2026-08-22`
+- Version / 版本: `1.5`
+- Last updated / 最后更新: `2026-12-07`
 - Baseline / 基线: `obj.intrgcc`
 - Scope / 范围: VirtIO MMIO transport (`virtio_blk_mmio`, `virtio_net_mmio`)
 
@@ -93,6 +93,39 @@ In `minix/drivers/storage/ramdisk/rc`:
   - `virtio_blk_mmio=yes|no|auto`
   - `virtio_net_mmio=yes|no|auto`
 - `lwip` is started after `virtio_net_mmio`.
+- On RISC-V QEMU, `ethif_bootstrap_riscv_qemu` brings `vio*` up and fills in
+  `10.0.2.15/24` and the default route through `10.0.2.2` only when each is
+  missing. Archived `eth0`/DHCP settings describe a separate example.
+  [ramdisk startup](../minix/drivers/storage/ramdisk/rc#L76),
+  [QEMU net options](../minix/scripts/qemu-riscv64.sh#L271), and
+  [RISC-V interface bootstrap](../minix/net/lwip/ethif.c#L964).
+
+### 4.3 Network Request Path / 网络请求路径
+
+- libc sends `socket()` to VFS as `VFS_SOCKET`. VFS `do_socket()` uses the
+  service-device layer to select the RS-registered per-domain `smap`. `sdev`
+  handles SDEV IPC, binds the service-returned socket ID to the file descriptor,
+  and completes asynchronous receives. [libc socket syscall](../minix/lib/libc/sys/socket.c#L46),
+  [VFS handler](../minix/servers/vfs/socket.c#L176),
+  [service-device routing](../minix/servers/vfs/sdev.c#L119), and
+  [async receive completion](../minix/servers/vfs/sdev.c#L989).
+- `lwip.conf` declares `INET`, `INET6`, `ROUTE`, and `LINK`. `uds.conf` declares
+  `LOCAL` for `AF_UNIX`. `lwip` dispatches TCP, UDP, and raw sockets, plus
+  route/link operations. The vendored protocol core is built by
+  `liblwip/lib/Makefile`. `ifconf.c` handles ioctl, and `tcpsock.c` signals
+  receive readiness through `SEV_RECV`. [lwIP domains](../minix/net/lwip/lwip.conf),
+  [UDS domain](../minix/net/uds/uds.conf), [dispatch](../minix/net/lwip/lwip.c#L151),
+  [protocol core build](../minix/lib/liblwip/lib/Makefile),
+  [ioctl handling](../minix/net/lwip/ifconf.c#L866), and
+  [TCP receive callback](../minix/net/lwip/tcpsock.c#L1018).
+- Network drivers announce `drv.net.*` names through DS. lwIP's `ndev` uses
+  `NDEV_SEND` and `NDEV_RECV` IPC with grants and pbuf chains. `libnetdriver`
+  copies data through `safecopy`. [driver registration](../minix/lib/libnetdriver/netdriver.c#L59),
+  [lwIP registration](../minix/net/lwip/ndev.c#L126), and
+  [grant and pbuf path](../minix/net/lwip/ndev.c#L742).
+- `virtio_net_mmio` batches RX replenishment and drains used rings on interrupts,
+  after TX, and on a periodic tick. Keep `VIRTIO_RING_F_EVENT_IDX` negotiated.
+  [VirtIO net implementation](../minix/drivers/net/virtio_net_mmio/virtio_net_mmio.c#L663).
 
 ## 5) Build and Refresh Workflow / 构建与刷新流程
 
@@ -177,20 +210,23 @@ Optional smoke:
 
 ### 7.2 Network path
 
-Expect / 期望:
-- interface `vio0` present.
-- IPv4 gateway ping works in user-net profile.
-- IPv6 loopback and link-local checks are stable.
+**Automated coverage**
+- `run_tests.sh kernel` and `all` invoke `qemu_net_smoke.py` when prerequisites
+  are available. The probe checks `virtio_net_mmio` initialization, MAC,
+  12-byte `virtio_net_hdr`, mergeable RX, EVENT_IDX, and 256 RX slots. It runs
+  `ifconfig vio0`, pings the IPv4 gateway `10.0.2.2`, and checks IPv6 `ping6 ::1`.
+  [test runner](../minix/tests/riscv64/run_tests.sh#L395) and
+  [network probe](../minix/tests/riscv64/qemu_net_smoke.py).
+- The IPv6 assertion covers loopback only. External IPv6 reachability and
+  end-to-end TCP/UDP behavior are outside this probe.
 
-Smoke commands:
+**Optional manual checks**
 
 ```sh
-ping -c 2 10.0.2.2
 ping -c 2 1.1.1.1
-ping6 -c 5 ::1
 ```
 
-For dual-VM link-local validation:
+A dual-VM link-local check can use the following command.
 
 ```sh
 ping6 -q -c 1 fe80::...%vio0
@@ -256,9 +292,9 @@ ping6 -q -c 1 fe80::...%vio0
 
 5. Regression gate:
 - keep both disk and network profiles in regular smoke runs.
-- for network, include both IPv4 (`10.0.2.2`) and IPv6 (`ping6 ::1`) checks.
-- automated: `python3 minix/tests/riscv64/qemu_net_smoke.py` (also run from
-  `minix/tests/riscv64/run_tests.sh kernel`).
+- Run the network smoke with `./minix/tests/riscv64/run_tests.sh kernel`.
+  [Section 7.2](#72-network-path) defines its automated assertions and optional
+  manual checks.
 - QEMU `-netdev` must pass `ipv4=on,ipv6=on` (`issue.md` `#76`).
 - Open residuals (`issue.md`): `#78` PLIC init overscan vs QEMU virt 96
   sources; `#79` skip `GUEST_FEATURES_SEL=1` on legacy MMIO; `#80` send

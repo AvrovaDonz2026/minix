@@ -720,6 +720,9 @@ cd minix/tests/riscv64
 - 默认 `qemu-riscv64.sh -n` 使用 user-net（slirp），可先用于公网连通性验收。
   Default `qemu-riscv64.sh -n` uses user-net (slirp), which is suitable for
   first-pass public reachability checks.
+- Socket-to-VirtIO flow, RISC-V interface bootstrap, and smoke-test scope are
+  documented in the [VirtIO driver guide](docs/RISCV64_VIRTIO_DRIVER_GUIDE.md).
+  套接字至 VirtIO 的调用链、RISC-V 接口启动配置与冒烟测试范围见该指南。
 - virtio-net-mmio datapath follows FreeBSD `if_vtnet` in userspace: VirtIO 1.0
   12-byte `virtio_net_hdr`, dedicated RX/TX rings, checksum offload, CTRL_VQ
   RX filter, and `VIRTIO_RING_F_EVENT_IDX`. Kick RX after a refill batch and

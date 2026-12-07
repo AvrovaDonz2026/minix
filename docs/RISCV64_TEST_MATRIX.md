@@ -34,9 +34,11 @@ Baseline paths use `obj.intrgcc`. Gateway ping (`#76`) is closed; do not treat
     device path if needed.
   - If the test binary and `dd`/`cmp` are missing in the guest, the smoke test
     skips.
-  - Network smoke is `python3 minix/tests/riscv64/qemu_net_smoke.py` (also
-    from `run_tests.sh kernel`). `#76` is closed: `-netdev` must be
-    `ipv4=on,ipv6=on`. Hosted nightly/release `ping_gw` already passed.
+- Automated assertion scope and optional manual checks are in the
+  [VirtIO driver guide §7.2](RISCV64_VIRTIO_DRIVER_GUIDE.md#72-network-path).
+  `./minix/tests/riscv64/run_tests.sh kernel` invokes the network probe when
+  prerequisites are available. `#76` is closed and `-netdev` must use
+  `ipv4=on,ipv6=on`. Prior hosted nightly/release `ping_gw` checks passed.
 
 ### Tier 2: Functional guest tests
 - Goal: validate userland behavior and device interaction under real loads.

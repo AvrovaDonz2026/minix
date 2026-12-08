@@ -857,17 +857,71 @@ codegen backend。
 
 # LLVM packaging full suite 使用强制模式
 LLVM_GATE_REQUIRE=all ./minix/tests/riscv64/run_tests.sh llvm
+
+# 可选 guest 交叉验证（宿主 clang -c + GNU gcc 链接 + QEMU 执行）
+LLVM_GATE_CROSS_RUN=1 ./minix/tests/riscv64/run_tests.sh llvm
 ```
 
 说明 / Notes:
-- Host 层检查 clang 3.6、`nbllvm-tblgen` / `nbclang-tblgen`、
-  `__riscv` / `__riscv_xlen 64` / `__minix`，以及 `clang -c`
-  不得产出 RISC-V 对象。
-- DESTDIR 层还拒绝 libc++ `__mutex_base`（riscv64 必须
-  `MKLIBCXX=no`，见 `issue.md` `#46`）。
-- Guest 层需要 `--disk-image`，在 QEMU 里跑 `clang --version`、
-  `-fsyntax-only` 与 `-emit-llvm`。
+- Host 层检查 clang/TableGen、前端/IR/宏（`__riscv` / `__riscv_xlen 64` /
+  `__minix`）：LLVM 18 必须产出真实 RISC-V `.o`；legacy 3.6.1 无该后端，仅覆盖
+  前端/IR。
+- DESTDIR 层还拒绝 libc++ `__mutex_base`（riscv64 必须 `MKLIBCXX=no`，
+  见 `issue.md` `#46`）。
+- Guest 层需要 `--disk-image`，在 QEMU 里跑 `clang --version`、`-fsyntax-only`
+  与 `-emit-llvm`（新鲜 IR；目标后端错误不再被接受为通过）。
+- LLVM packaging 在真实 QEMU 启动里验证 hosted 交叉链路
+  （`LLVM_GATE_CROSS_RUN=1`）：同一启动内构建并运行五种 payload：
+  `gnu-c`（Clang `-c` -> GNU gcc/GNU ld，校验 `strtod`/`strtold`）、
+  `driver-c`（clang driver 经 GNU ld 链接，`-fuse-ld=bfd` +
+  `-nostdlib` 显式 CRT/库；不是默认 hosted 自动探测）、
+  `cxx-gnu`（clang++ 无 STL 对象，仅验证 codegen/类/模板 ABI，
+  不验证 libstdc++/异常/RTTI/STL ->
+  GNU gcc 链接；`-fno-exceptions -fno-rtti` 避开 GNU ld 2.23.2
+  不识别的 clang eh_frame 中 R_RISCV_SUB32 (0x39) 重定位）、`lld-int`（显式 LLD 单遍 `_gp=ADDR(.sdata)+0x800`
+  链接整数 probe）与 `clang-lld-int`（`clang -fuse-ld=lld` 同配方）。
+  每种仅检查零退出码与 stdout 非空（不检查精确输出）。
+  已知限制以 `KNOWN` 行报告、永不计 PASS：bare `clang --sysroot`
+  链接走 baremetal 路径（`unable to find library -lc/-lm/-lgcc`）；
+  LLD 链接 lp64d 对象报 floating-point ABI 不一致。
+  LLD 还需 `--image-base=0x800000`、`--no-dynamic-linker`、
+  `-z norelro`、`--build-id=none` 与单遍 `_gp=ADDR(.sdata)+0x800`，因为默认 LLD 输出
+  超出 MINIX libexec 的 512 字节 phdr 窗口。链接不用 guest 内
+  `/usr/bin/cc`。
 - 详见 `issue.md` `#42`。
+
+### Modern CMake LLVM (RV64 host cross) / 现代 CMake LLVM（RV64 宿主交叉）
+
+`MKLLVM_CMAKE=yes`（riscv64 默认）用 CMake 构建 LLVM 18.1.8 host 交叉
+编译器，安装在 `$TOOLDIR/bin/riscv64-elf32-minix-clang{,++,-cpp}`。
+它是宿主交叉编译器：编译（`-c` / 汇编 / `-emit-llvm`）使用 clang 18
+RISC-V codegen backend；链接使用宿主 MINIX 交叉 GCC/GNU ld（`${triple}-ld`
+保持 GNU ld，未被 LLD 覆盖；LLD 只在 `${triple}-ld.lld` 别名下提供），
+不是 guest `/usr/bin/cc`。guest Clang 3.6.1 只做语法/IR，不受影响。
+
+支持的 hosted C 两步流程（`llvm_toolchain_gate.sh` `--mode guest`
+加 `LLVM_GATE_CROSS_RUN=1` 在真实 QEMU 启动里验证；不宣称 native
+clang hosted 链接；bare clang 默认链接与 lp64d/LLD 限制见上文
+`KNOWN` 说明）：
+
+```bash
+# 假设 TOOLDIR 已设为真实 tooldir 目录，DESTDIR 是完整的
+# destdir.evbriscv64（包含 usr/include 与 usr/lib）。
+# 1) 编译：modern clang（riscv64 wrapper 默认带
+#    -march=rv64imafd -mabi=lp64d -mcmodel=medany -Xclang -mlong-double-64）
+"$TOOLDIR/bin/riscv64-elf32-minix-clang" --sysroot="$DESTDIR" \
+  -c hello.c -o hello.o
+
+# 2) 链接：真实 MINIX GCC driver（crt0/crti/crtbegin/crtend/crtn、
+#    -L<sysroot>/usr/lib、GNU ld）
+"$TOOLDIR/bin/riscv64-elf32-minix-gcc" --sysroot="$DESTDIR" \
+  -march=RV64IMAFD -mcmodel=medany -s hello.o -o hello
+```
+
+- 仅在显式 `--sysroot` 指向 MINIX root 时注入 `-iwithsysroot /usr/include`；
+  `-nostdinc` / `-nostdlibinc` 会禁用注入，保持无宿主头泄漏。
+- 长双精度与 GCC 一致（`-mlong-double-64`，64-bit long double ABI）。
+- 链接输出为动态 MINIX ELF（PT_INTERP `/usr/libexec/ld.elf_so`）。
 
 2026-02-20 关键修复记录 / 2026-02-20 Key Fix Record:
 - 修复 `minix/servers/vm/alloc.c` 中 RV64 `NO_MEM` 哨兵宽度/符号扩展问题，

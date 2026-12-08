@@ -794,6 +794,16 @@ jobs:
           export NATIVE_GATE_TIMEOUT=300
           export NATIVE_GATE_CMD_TIMEOUT=180
           export LLVM_GATE_REQUIRE=all
+          # Real host cross run: TOOLDIR clang/clang++ --sysroot="$DESTDIR"
+          # builds gnu-c (GNU gcc link), driver-c (clang driver via GNU
+          # ld), cxx-gnu (no-STL C++ via GNU gcc), lld-int (explicit LLD)
+          # and clang-lld-int (-fuse-ld=lld) payloads, each uudecode-
+          # installed and executed in the same QEMU boot (not the 3.6.1
+          # guest clang). Baremetal-default and lp64d/LLD limits are
+          # reported as KNOWN, never PASS. Fails the lane when any
+          # payload build or guest run is missing; assertions live in
+          # llvm_toolchain_gate.sh.
+          export LLVM_GATE_CROSS_RUN=1
           echo "[full-suite] TOOLDIR=${TOOLDIR}"
           run_case() {
             local name="$1"
@@ -910,12 +920,13 @@ jobs:
             echo ""
             echo "### LLVM gates (before packaging)"
             echo "- Host: \`llvm_toolchain_gate.sh --mode host --require host\` (riscv64 + i586 MINIX)"
+            echo "- Cross-run (LLVM_GATE_CROSS_RUN=1): gnu-c, driver-c (clang via GNU ld), cxx-gnu (no-STL), lld-int + clang-lld-int; baremetal/lp64d-LLD limits are KNOWN, never PASS"
             echo "- DESTDIR: \`llvm_toolchain_gate.sh --mode destdir --require destdir\`"
             echo "- Build flags: \`MKLLVM=yes MKLLVM_CMAKE=yes MKLIBCXX=no\`"
             echo ""
             echo "### Full Test Suite (blocking)"
             echo "- Runner sequence: \`llvm -> build -> user -> native -> kernel -> gate(timeout 900s)\`"
-            echo "- Environment: \`SMOKE_DD_UNSAFE=1 SMOKE_ROUNDS=1 LLVM_GATE_REQUIRE=all\`"
+            echo "- Environment: \`SMOKE_DD_UNSAFE=1 SMOKE_ROUNDS=1 LLVM_GATE_REQUIRE=all LLVM_GATE_CROSS_RUN=1\`"
             echo "- Suite rc: \`${suite_rc}\`"
             echo "- Logs: artifact \`riscv64-llvm-full-suite-log-${{ steps.meta.outputs.llvm_stamp }}-${{ steps.meta.outputs.short_sha }}\`"
           } >> "${GITHUB_STEP_SUMMARY}"

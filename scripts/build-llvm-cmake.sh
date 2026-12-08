@@ -155,11 +155,52 @@ install_wrappers() {
     local dest="$1"
     local bin="$2"
     local triple_target="$3"
-    cat > "${dest}" <<EOF
+    if [ "${triple_target}" = "riscv64-elf32-minix" ]; then
+      # riscv64: hosted C support conditional on an explicit --sysroot.
+      # Default stays freestanding (no header injection, no host leakage).
+      # With --sysroot pointing at a MINIX root (combined --sysroot=<dir>
+      # or split "--sysroot <dir>", honoring the LAST occurrence, scanning
+      # stops at --): add -iwithsysroot /usr/include unless -nostdinc /
+      # -nostdlibinc was passed, plus GCC-compatible MINIX ABI defaults
+      # (long double matches GCC: fp64).  ${bin} is baked in at install
+      # time; runtime variables are escaped so each wrapper keeps its own
+      # clang / clang++ / clang-cpp driver mode.
+      cat > "${dest}" <<EOF
+#!/bin/sh
+sysroot=
+nostd=0
+prev=
+for arg in "\$@"; do
+  case "\$prev" in
+    --sysroot)
+      sysroot="\$arg"
+      prev=
+      continue
+      ;;
+  esac
+  case "\$arg" in
+    --) break ;;
+    -nostdinc|-nostdlibinc) nostd=1 ;;
+    --sysroot=*) sysroot=\${arg#--sysroot=} ;;
+    --sysroot) prev=\$arg ;;
+    *) prev=\$arg ;;
+  esac
+done
+if [ -n "\$sysroot" ] && [ -d "\$sysroot/usr/include" ] && [ "\$nostd" -eq 0 ]; then
+  set -- -iwithsysroot /usr/include "\$@"
+fi
+exec "${bin}" --target=riscv64-elf32-minix \\
+  -D__minix=3 -D__minix__=3 -D__Minix__=3 \\
+  -march=rv64imafd -mabi=lp64d -mcmodel=medany -Xclang -mlong-double-64 \\
+  "\$@"
+EOF
+    else
+      cat > "${dest}" <<EOF
 #!/bin/sh
 exec "${bin}" --target=${triple_target} \\
   -D__minix=3 -D__minix__=3 -D__Minix__=3 "\$@"
 EOF
+    fi
     chmod 755 "${dest}"
   }
 
@@ -167,8 +208,21 @@ EOF
     write_wrapper "${bindir}/${triple}-clang" "${clang}" "${triple}"
     write_wrapper "${bindir}/${triple}-clang++" "${clangxx}" "${triple}"
     write_wrapper "${bindir}/${triple}-clang-cpp" "${clangcpp}" "${triple}"
+  done
+
+  # Preserve the canonical GNU ${triple}-ld (binutils); restore it if a
+  # previous run left our old ld.lld symlink on top of that name, and
+  # publish the lld linker under a dedicated non-colliding alias.
+  for triple in riscv64-elf32-minix i586-elf32-minix; do
+    if [ -L "${bindir}/${triple}-ld" ] && \
+       [ "$(readlink "${bindir}/${triple}-ld" 2>/dev/null)" = "${lld}" ]; then
+      rm -f "${bindir}/${triple}-ld"
+    fi
+    if [ ! -e "${bindir}/${triple}-ld" ] && [ -x "${TOOLDIR}/${triple}/bin/ld" ]; then
+      ln -sf "${TOOLDIR}/${triple}/bin/ld" "${bindir}/${triple}-ld"
+    fi
     if [ -x "${lld}" ]; then
-      ln -sf "${lld}" "${bindir}/${triple}-ld"
+      ln -sf "${lld}" "${bindir}/${triple}-ld.lld"
     fi
   done
 
@@ -186,53 +240,13 @@ EOF
   "${bindir}/i586-elf32-minix-clang" --version | head -n 3
 }
 
-install_destdir() {
-  [ -n "${DESTDIR:-}" ] || return 0
-  local prefix="${TOOLDIR}/llvm-${LLVM_VERSION}"
-  local root="${DESTDIR}"
-  local clang="${prefix}/bin/clang"
-  local clangxx="${prefix}/bin/clang++"
-  local clangcpp="${prefix}/bin/clang-cpp"
-
-  [ -x "${clang}" ] || die "cannot install DESTDIR: clang missing"
-
-  mkdir -p "${root}/usr/bin"
-
-  write_guest_wrapper() {
-    local dest="$1"
-    local bin="$2"
-    cat > "${dest}" <<EOF
-#!/bin/sh
-exec "${bin}" --target=riscv64-elf32-minix \\
-  -D__minix=3 -D__minix__=3 -D__Minix__=3 "\$@"
-EOF
-    chmod 755 "${dest}"
-  }
-
-  write_guest_wrapper "${root}/usr/bin/clang" "${clang}"
-  write_guest_wrapper "${root}/usr/bin/clang++" "${clangxx}"
-  write_guest_wrapper "${root}/usr/bin/clang-cpp" "${clangcpp}"
-
-  log "installed guest clang wrappers under ${root}/usr/bin"
-}
-
 main() {
   log "LLVM ${LLVM_VERSION} CMake build for MINIX (riscv64 + i586)"
   log "TOOLDIR=${TOOLDIR:-unset} DESTDIR=${DESTDIR:-unset}"
 
-  if [ -n "${LLVM_INSTALL_ONLY:-}" ]; then
-    install_destdir
-    log "DESTDIR install only; done"
-    return 0
-  fi
-
   fetch_sources
   apply_patches
   build_llvm
-
-  if [ -n "${LLVM_DESTDIR_INSTALL:-}" ] && [ -n "${DESTDIR:-}" ]; then
-    install_destdir
-  fi
 
   log "done"
 }

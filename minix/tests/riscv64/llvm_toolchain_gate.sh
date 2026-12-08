@@ -11,7 +11,18 @@
 #   destdir  guest clang ELF payload; /usr/bin/cc stays gcc;
 #            libc++ must not install __mutex_base over libstdc++;
 #            clang embeds static libstdc++/libgcc (no NEEDED libstdc++.so)
-#   guest    QEMU: clang --version, -dM, -emit-llvm; LLVM 18+ also tests -c
+#   guest    QEMU: clang --version, -dM, -emit-llvm; LLVM 18+ also tests -c.
+#            LLVM_GATE_CROSS_RUN=1 adds the real hosted chain here: host
+#            LLVM 18/clang object -> MINIX GNU gcc/GNU ld link -> base64
+#            transport -> uudecode install -> run on this same boot
+#            (guest LLVM 3.6.1 stays syntax/IR only: no RISC-V backend).
+#            Cross-run also builds+runs, in the same boot: clang-driver
+#            invocation through GNU ld (-fuse-ld=bfd, -nostdlib + explicit
+#            CRT/libs; NOT default hosted autodetection), a no-STL C++
+#            object (codegen/class/template ABI only; NOT libstdc++,
+#            exceptions, RTTI or STL) via GNU gcc link, an explicit LLD
+#            link and a clang -fuse-ld=lld link (integer probe; see
+#            run_guest_layer for the lp64d/LLD and baremetal limits).
 #
 # Exit codes:
 #   0 = pass
@@ -41,6 +52,7 @@ X86_CLANG_TARGET="${LLVM_X86_CLANG_TARGET:-i586-elf32-minix}"
 passed=0
 failed=0
 skipped=0
+known=0
 
 usage() {
   cat <<'USAGE'
@@ -69,6 +81,7 @@ log() { echo "[llvm-gate] $*"; }
 log_pass() { echo "[llvm-gate] PASS: $*"; passed=$((passed + 1)); }
 log_fail() { echo "[llvm-gate] FAIL: $*" >&2; failed=$((failed + 1)); }
 log_skip() { echo "[llvm-gate] SKIP: $*"; skipped=$((skipped + 1)); }
+log_known() { echo "[llvm-gate] KNOWN: $*"; known=$((known + 1)); }
 
 detect_llvm_generation() {
   local verfile="$1"
@@ -172,6 +185,25 @@ find_host_bin() {
     fi
   done
   return 1
+}
+# Echo the GNU-ld _gp value for an LLD-linked probe: the address MINIX's
+# GNU ld script assigns (_gp = .sdata + 0x800). Callers prefer asking LLD
+# itself (--defsym=_gp=ADDR(.sdata)+0x800, single pass); this fallback
+# derives it from a dummy-_gp pass-1 link via readelf. Section numbers
+# vary ([ 5] vs [15]), so strip the leading bracket field first, then
+# take name/type/address positionally and require an exact .sdata match.
+# Args: readelf, elf.
+lld_gp_for() {
+  local readelf="$1" elf="$2" addr
+  [ -n "$readelf" ] && [ -x "$readelf" ] || return 1
+  addr="$("$readelf" -W -S "$elf" 2>/dev/null | awk '
+    /^[[:space:]]*\[[[:space:]]*[0-9]+\][[:space:]]/ {
+      sub(/^[[:space:]]*\[[[:space:]]*[0-9]+\][[:space:]]+/, "")
+      if ($1 == ".sdata") { print $3; exit }
+    }')"
+  [ -n "$addr" ] || return 1
+  case "$addr" in *[!0-9a-fA-F]*) return 1 ;; esac
+  printf '0x%x' $((0x$addr + 0x800))
 }
 
 host_machine_of() {
@@ -297,22 +329,19 @@ run_host_target_checks() {
   fi
 
   ir="${tmp}/${label}-add.ll"
-  if "$clang" -target "$target" -ffreestanding -nostdinc \
-      -emit-llvm -S -x c "$src" -o "$ir" 2>"${tmp}/${label}-ir.err"; then
-    if grep -Eq 'define[[:space:]].*@add' "$ir"; then
-      log_pass "${label}: clang -emit-llvm -S (C IR)"
-    else
-      log_fail "${label}: clang -emit-llvm produced IR without @add"
-      head -n 40 "$ir" >&2 || true
-    fi
+  set +e
+  "$clang" -target "$target" -ffreestanding -nostdinc \
+      -emit-llvm -S -x c "$src" -o "$ir" 2>"${tmp}/${label}-ir.err"
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] && grep -Eq 'define[[:space:]].*@add' "$ir"; then
+    log_pass "${label}: clang -emit-llvm -S (C IR)"
+  elif [ "$rc" -eq 0 ]; then
+    log_fail "${label}: clang -emit-llvm produced IR without @add"
+    head -n 40 "$ir" >&2 || true
   else
-    if grep -Eqi 'no available targets|unable to create target|cannot be turned into an executable' \
-         "${tmp}/${label}-ir.err"; then
-      log_pass "${label}: clang -emit-llvm skipped (no backend, expected)"
-    else
-      log_fail "${label}: clang -emit-llvm -S"
-      cat "${tmp}/${label}-ir.err" >&2 || true
-    fi
+    log_fail "${label}: clang -emit-llvm -S failed (legacy 3.6.1: IR only, no skip)"
+    cat "${tmp}/${label}-ir.err" >&2 || true
   fi
 
   cxxir="${tmp}/${label}-add.ll.cpp"
@@ -618,7 +647,9 @@ run_destdir_layer() {
 }
 
 run_guest_layer() {
-  local root kern disk
+  local root kern disk probe_cmdtsv="" probe_cmdfile=""
+  # shellcheck disable=SC2064
+  trap 'rm -f "$probe_cmdtsv" "$probe_cmdfile"; trap - RETURN' RETURN
 
   root="$(detect_destdir || true)"
   kern="$(detect_kernel || true)"
@@ -685,6 +716,358 @@ run_guest_layer() {
   log "guest destdir: $root"
   log "guest disk: $disk"
 
+  # /usr must be writable for writing fresh IR (lt.c/lt.ll);
+  # the existing prepare_usr_mount* sequence mounts a writable /usr.  Clear
+  # stale outputs before emitting so old files can never satisfy checks; a
+  # failed redirect/report then fails its own step with no extra probes.
+  local guest_cmds=(
+    'prepare_usr_umount=/bin/umount /usr >/dev/null 2>&1 || true'
+    'prepare_usr_mount_stage1=[ -x /usr/bin/clang ] || /bin/mount -t ext2 /dev/c0d0p2 /usr'
+    'prepare_usr_mount_stage2=[ -x /usr/bin/clang ] || /bin/mount -t ext2 /dev/c0d1p2 /usr || true'
+    'prepare_usr_check=/bin/mount | /bin/grep /usr >/dev/null || (/bin/mount; false)'
+    'llvm_clang_detect=test -x /usr/bin/clang'
+    'llvm_clangxx_detect=test -e /usr/bin/clang++'
+    'llvm_clang_version=/usr/bin/clang --version >/usr/lt_ver.txt && test -s /usr/lt_ver.txt'
+    'llvm_cc_is_gcc=test -x /usr/bin/gcc || test -x /usr/bin/cc'
+    'llvm_src_prep=: >/usr/lt.ll && : >/usr/lt_ir.err && printf "int add(int a,int b){return a+b;}\n" >/usr/lt.c'
+    'llvm_syntax=/usr/bin/clang -ffreestanding -nostdinc -fsyntax-only /usr/lt.c'
+    'llvm_macros=/usr/bin/clang -ffreestanding -nostdinc -dM -E -x c /dev/null >/usr/lt_m.h'
+    'llvm_macros_riscv=grep __riscv /usr/lt_m.h >/dev/null'
+    'llvm_emit_ir=/usr/bin/clang -ffreestanding -nostdinc -emit-llvm -S /usr/lt.c -o /usr/lt.ll'
+    'llvm_emit_ir_ok=grep -Eq "define[[:space:]].*@add" /usr/lt.ll'
+  )
+
+  # Opt-in LLVM_GATE_CROSS_RUN=1: run the real host cross toolchain here
+  # (NOT the guest 3.6.1 clang, which has no RISC-V backend). Five
+  # payloads are built on the host and run on this same guest boot:
+  #   gnu-c    clang -c (lp64d) -> MINIX GNU gcc/GNU ld link
+  #   driver-c clang driver link via GNU ld (-fuse-ld=bfd,
+  #            -nostdlib + explicit crt, -B gnubin for riscv ld.bfd)
+  #   cxx-gnu  clang++ -c (no-STL, -fno-exceptions -fno-rtti) ->
+  #            MINIX GNU gcc link (GNU ld 2.23.2 cannot read clang's
+  #            R_RISCV_SUB32 (0x39) reloc in default eh_frame; suppression avoids it)
+  #   lld-int  clang -c (-mabi=lp64, integer probe) -> explicit LLD link
+  #            AND clang -fuse-ld=lld link (single-pass _gp=ADDR(.sdata)+0x800;
+  #            driver form reads _gp back from the explicit output)
+  # cxx-gnu scope: this no-STL probe only (see header). The probe
+  # declares its tiny C surface itself.
+  # KNOWN limits, reported (never counted as PASS):
+  #   * bare clang --sysroot link: clang treats riscv64-elf32-minix as
+  #     baremetal (LLD, -Bstatic, baremetal -L paths, -lc -lm -lgcc,
+  #     no crt0) -> "unable to find library -lc/-lm/-lgcc".
+  #   * LLD with an lp64d object: "cannot link object files with
+  #     different floating-point ABI" (clang tag 0x4 vs GCC crt tag 0x0;
+  #     no LLD flag relaxes it). FP code also cannot reuse the lp64/
+  #     LLD recipe against the lp64d libc. LLD needs --image-base
+  #     0x800000, --no-dynamic-linker, -z norelro, --build-id=none and
+  #     a single-pass _gp=ADDR(.sdata)+0x800 (see lld_gp_for); default LLD output exceeds
+  #     MINIX libexec's 512-byte phdr window (exec_elf.c SECTOR_SIZE).
+  if [ "${LLVM_GATE_CROSS_RUN:-0}" = "1" ]; then
+    local cross_tooldir cross_clang cross_clangxx cross_gcc cross_lld cross_readelf
+    local cross_src cross_libgcc_dir cross_gnubin
+    cross_tooldir="$(detect_tooldir || true)"
+    cross_clang="$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-clang || true)"
+    cross_clangxx="$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-clang++ || true)"
+    cross_gcc="$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-gcc || true)"
+    cross_lld="$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-ld.lld ld.lld || true)"
+    cross_readelf="$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-readelf readelf || true)"
+    if [ ! -x "$cross_clang" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: missing riscv64-elf32-minix-clang under ${cross_tooldir:-no TOOLDIR}/bin"
+      return 0
+    fi
+    if [ ! -x "$cross_gcc" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: missing riscv64-elf32-minix-gcc under ${cross_tooldir:-no TOOLDIR}/bin"
+      return 0
+    fi
+    if [ ! -x "$cross_clangxx" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: missing riscv64-elf32-minix-clang++ under ${cross_tooldir:-no TOOLDIR}/bin"
+      return 0
+    fi
+    if [ ! -x "$cross_lld" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: missing riscv64-elf32-minix-ld.lld (LLD) under ${cross_tooldir:-no TOOLDIR}/bin"
+      return 0
+    fi
+    if [ ! -x "$cross_readelf" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: missing riscv64-elf32-minix-readelf under ${cross_tooldir:-no TOOLDIR}/bin"
+      return 0
+    fi
+    if [ ! -f "$root/usr/lib/crt0.o" ] || [ ! -f "$root/usr/lib/libc.a" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: sysroot missing usr/lib/crt0.o and/or usr/lib/libc.a under $root"
+      return 0
+    fi
+    cross_libgcc_dir="$(dirname "$("$cross_gcc" --sysroot="$root" -print-libgcc-file-name 2>/dev/null || true)")"
+    if [ -z "$cross_libgcc_dir" ] || [ ! -f "$cross_libgcc_dir/libgcc.a" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: MINIX libgcc.a not found via gcc -print-libgcc-file-name"
+      return 0
+    fi
+
+    if ! cross_src="$(mktemp -d "${TMPDIR:-/tmp}/llvm-gate-cross.XXXXXX")"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: mktemp failed"
+      return 0
+    fi
+    trap 'rm -rf "$cross_src"; rm -f "$probe_cmdtsv" "$probe_cmdfile"; trap - RETURN' RETURN
+    cross_gnubin="$cross_src/gnubin"
+    mkdir -p "$cross_gnubin"
+    local ld_abs=""
+    ld_abs="$(readlink -f "$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-ld)" 2>/dev/null || true)"
+    if [ -z "$ld_abs" ] || [ ! -x "$ld_abs" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: cannot resolve riscv64-elf32-minix-ld to an absolute executable"
+      return 0
+    fi
+    ln -s "$ld_abs" "$cross_gnubin/ld"
+    ln -s "$ld_abs" "$cross_gnubin/ld.bfd"
+    cat >"$cross_src/lt.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+  if (argc != 3 || strtod(argv[1], NULL) != 1.25 || strtold(argv[2], NULL) != 3.5L)
+    return 1;
+  return puts("clang-hello: libc ABI OK") < 0;
+}
+EOF
+    cat >"$cross_src/lt_int.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+  if (argc != 2 || strcmp(argv[1], "42") != 0) return 1;
+  return puts("lld-int: OK") < 0;
+}
+EOF
+    cat >"$cross_src/lt_cxx.cc" <<'EOF'
+// No-STL C++ probe: declare the tiny C surface used (sysroot has no
+// usable cross libstdc++ headers for clang++/g++; see gate header).
+extern "C" {
+int printf(const char *, ...);
+}
+class Acc {
+public:
+  explicit Acc(int v) : v_(v) {}
+  int get() const { return v_; }
+  int bump(int d) { v_ += d; return v_; }
+private:
+  int v_;
+};
+template <typename T> T add_t(T a, T b) { return a + b; }
+namespace ns { inline int triple(int x) { return x * 3; } }
+int main(int argc, char **argv) {
+  if (argc != 2) return 2;
+  Acc a(40);
+  int v = a.bump(add_t<int>(1, 1));
+  if (v != 42 || ns::triple(14) != 42) return 1;
+  return printf("cxx-hello: C++ ABI OK %d\n", a.get()) < 0;
+}
+EOF
+    if ! "$cross_clang" --sysroot="$root" -c "$cross_src/lt.c" \
+        -o "$cross_src/lt.o" 2>"$cross_src/lt.err"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: host clang -c failed"
+      sed -n '1,20p' "$cross_src/lt.err" >&2 || true
+      return 0
+    fi
+    if ! "$cross_gcc" --sysroot="$root" -march=RV64IMAFD -mcmodel=medany -s \
+        "$cross_src/lt.o" -o "$cross_src/clang-hello" \
+        2>"$cross_src/lt_link.err"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: MINIX gcc link failed"
+      sed -n '1,20p' "$cross_src/lt_link.err" >&2 || true
+      return 0
+    fi
+    if ! "$cross_clang" --sysroot="$root" -c "$cross_src/lt_int.c" \
+        -o "$cross_src/lt_int.o" 2>"$cross_src/lt_int.err" || \
+       ! "$cross_clang" --sysroot="$root" -mabi=lp64 -c "$cross_src/lt_int.c" \
+        -o "$cross_src/lt_int_lp64.o" 2>"$cross_src/lt_int_lp64.err"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: host clang -c (int probe) failed"
+      sed -n '1,20p' "$cross_src/lt_int.err" "$cross_src/lt_int_lp64.err" >&2 || true
+      return 0
+    fi
+    if ! "$cross_clangxx" --sysroot="$root" -nostdinc++ \
+        -fno-exceptions -fno-rtti -c "$cross_src/lt_cxx.cc" \
+        -o "$cross_src/lt_cxx.o" 2>"$cross_src/lt_cxx.err"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: host clang++ -c failed"
+      sed -n '1,20p' "$cross_src/lt_cxx.err" >&2 || true
+      return 0
+    fi
+    local -a cross_crt=(
+      "$root/usr/lib/crt0.o" "$root/usr/lib/crti.o" "$root/usr/lib/crtbegin.o"
+    )
+    local -a cross_crt_end=(
+      "$root/usr/lib/crtend.o" "$root/usr/lib/crtn.o"
+    )
+    # driver-c: clang driver performs the link itself (GNU ld).
+    if ! "$cross_clang" --sysroot="$root" -fuse-ld=bfd -B "$cross_gnubin" \
+        -nostdlib "${cross_crt[@]}" "$cross_src/lt.o" \
+        -L"$root/usr/lib" -L"$cross_libgcc_dir" -Wl,-Bstatic -lgcc -lc -lgcc -Wl,-Bdynamic \
+        "${cross_crt_end[@]}" -o "$cross_src/driver-hello" \
+        2>"$cross_src/driver_link.err"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: clang driver link (GNU ld) failed"
+      sed -n '1,20p' "$cross_src/driver_link.err" >&2 || true
+      return 0
+    fi
+    # cxx-gnu: clang++ object via unchanged MINIX GNU gcc driver link.
+    if ! "$cross_gcc" --sysroot="$root" -march=RV64IMAFD -mcmodel=medany -s \
+        "$cross_src/lt_cxx.o" -o "$cross_src/cxx-hello" \
+        2>"$cross_src/cxx_link.err"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: MINIX gcc link of clang++ object failed"
+      sed -n '1,20p' "$cross_src/cxx_link.err" >&2 || true
+      return 0
+    fi
+    # lld-int (explicit LLD): single-pass _gp via linker-script
+    # expression (proven against pinned LLVM 18 LLD:
+    # --defsym=_gp=ADDR(.sdata)+0x800). The clang-driver form below
+    # reuses the concrete value read back from this output via nm;
+    # lld_gp_for (readelf, exact .sdata) is the fallback if nm fails.
+    local lld_gp=""
+    if ! "$cross_lld" -m elf64lriscv --sysroot="$root" \
+        --no-dynamic-linker -z norelro --build-id=none \
+        --image-base=0x800000 '--defsym=_gp=ADDR(.sdata)+0x800' -z noexecstack \
+        "${cross_crt[@]}" "$cross_src/lt_int_lp64.o" \
+        -L"$root/usr/lib" -L"$cross_libgcc_dir" -Bstatic -lgcc -lc -lgcc -Bdynamic \
+        "${cross_crt_end[@]}" -o "$cross_src/lld-int" \
+        2>"$cross_src/lld_int.err"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: explicit LLD link failed"
+      sed -n '1,20p' "$cross_src/lld_int.err" >&2 || true
+      return 0
+    fi
+    local cross_nm=""
+    cross_nm="$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-nm nm || true)"
+    if [ -n "$cross_nm" ] && [ -x "$cross_nm" ]; then
+      lld_gp="$("$cross_nm" "$cross_src/lld-int" 2>/dev/null | awk '$3 == "_gp" {print "0x" $1; exit}')"
+    fi
+    if [ -z "$lld_gp" ]; then
+      lld_gp="$(lld_gp_for "$cross_readelf" "$cross_src/lld-int" || true)"
+    fi
+    if [ -z "$lld_gp" ]; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: could not resolve _gp value for clang -fuse-ld=lld link"
+      return 0
+    fi
+    # lld-int (clang -fuse-ld=lld): same recipe through the driver.
+    if ! "$cross_clang" --sysroot="$root" -mabi=lp64 -nostdlib \
+        -fuse-ld=lld "${cross_crt[@]}" "$cross_src/lt_int_lp64.o" \
+        -L"$root/usr/lib" -L"$cross_libgcc_dir" -Wl,-Bstatic -lgcc -lc -lgcc -Wl,-Bdynamic \
+        "${cross_crt_end[@]}" \
+        -Wl,--no-dynamic-linker -Wl,-z,norelro -Wl,--build-id=none \
+        -Wl,--image-base=0x800000 -Wl,--defsym=_gp="$lld_gp" \
+        -Wl,-z,noexecstack -o "$cross_src/clang-lld-int" \
+        2>"$cross_src/clang_lld.err"; then
+      log_fail "LLVM_GATE_CROSS_RUN=1: clang -fuse-ld=lld link failed"
+      sed -n '1,20p' "$cross_src/clang_lld.err" >&2 || true
+      return 0
+    fi
+    # KNOWN diagnostics (host-side only; never PASS): baremetal default
+    # link and lp64d-object LLD link. Logged with the exact stderr so a
+    # future fix can promote them to real payloads.
+    if "$cross_clang" --sysroot="$root" "$cross_src/lt.o" \
+        -o "$cross_src/baremetal-probe" 2>"$cross_src/baremetal.err"; then
+      log_known "bare clang --sysroot link unexpectedly succeeded; promote baremetal-probe to a payload"
+    else
+      log_known "bare clang --sysroot link (baremetal default): $(head -n 1 "$cross_src/baremetal.err")"
+    fi
+    if "$cross_lld" -m elf64lriscv --sysroot="$root" \
+        --no-dynamic-linker -z norelro --build-id=none \
+        --image-base=0x800000 --defsym=_gp="$lld_gp" -z noexecstack \
+        "${cross_crt[@]}" "$cross_src/lt.o" \
+        -L"$root/usr/lib" -L"$cross_libgcc_dir" -Bstatic -lgcc -lc -lgcc -Bdynamic \
+        "${cross_crt_end[@]}" -o "$cross_src/lld-lp64d-probe" \
+        2>"$cross_src/lld_lp64d.err"; then
+      log_known "LLD link of lp64d object unexpectedly succeeded; promote lld-lp64d-probe to a payload"
+    else
+      log_known "LLD link of lp64d object: $(head -n 1 "$cross_src/lld_lp64d.err")"
+    fi
+    # Strip payloads: guest checks are exec-exit + marker only, and
+    # unstripped ELFs (100+ base64 blocks each) risk the 900s wrapper.
+    local cross_strip=""
+    cross_strip="$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-strip strip || true)"
+    if [ -n "$cross_strip" ] && [ -x "$cross_strip" ]; then
+      for cross_elf in clang-hello driver-hello cxx-hello lld-int clang-lld-int; do
+        "$cross_strip" "$cross_src/$cross_elf" 2>/dev/null || true
+      done
+    fi
+    local cross_payload_names=(clang-hello driver-hello cxx-hello lld-int clang-lld-int)
+    local cross_elf payload_b64 part
+    guest_cmds+=(
+      'llvm_cross_stage=cross_dir=$(/usr/bin/mktemp -d /usr/llvm-cross.XXXXXX) && test -n "$cross_dir"'
+    )
+    for cross_elf in "${cross_payload_names[@]}"; do
+      if [ ! -s "$cross_src/$cross_elf" ]; then
+        log_fail "LLVM_GATE_CROSS_RUN=1: linked ELF missing/empty: $cross_elf"
+        return 0
+      fi
+      if ! payload_b64="$(base64 -w 76 "$cross_src/$cross_elf")"; then
+        log_fail "LLVM_GATE_CROSS_RUN=1: base64 encode failed: $cross_elf"
+        return 0
+      fi
+      # Batch 20 base64 lines per guest command as newline-joined
+      # printf lines (one printf exec per line, 20 lines per command).
+      # Each physical line stays short: a single ~1600-char argv line
+      # and 100-line mega-commands both overflow the guest tty input
+      # buffer (continuation-prompt timeouts observed locally), while
+      # unbatched 1-exec-per-line (18k round-trips) stresses guest VFS.
+      # Identical begin-base64 framing throughout.
+      local batch="" batch_n=0
+      part=0
+      guest_cmds+=("llvm_cross_${cross_elf}_header=printf \"%s\\n\" \"begin-base64 700 $cross_elf\" >\"\$cross_dir/$cross_elf.payload\"")
+      while IFS= read -r line; do
+        batch="${batch}printf '%s\\n' '$line' >>\"\$cross_dir/$cross_elf.payload\""$'\n'
+        batch_n=$((batch_n + 1))
+        if [ "$batch_n" -ge 20 ]; then
+          part=$((part + 1))
+          guest_cmds+=("llvm_cross_${cross_elf}_payload_${part}=${batch%$'\n'}")
+          batch=""
+          batch_n=0
+        fi
+      done <<<"$payload_b64"
+      if [ -n "$batch" ]; then
+        part=$((part + 1))
+        guest_cmds+=("llvm_cross_${cross_elf}_payload_${part}=${batch%$'\n'}")
+      fi
+      guest_cmds+=(
+        "llvm_cross_${cross_elf}_decode=printf \"%s\\n\" \"====\" >>\"\$cross_dir/$cross_elf.payload\" && /usr/bin/uudecode -o \"\$cross_dir/$cross_elf\" \"\$cross_dir/$cross_elf.payload\" && test -s \"\$cross_dir/$cross_elf\""
+        "llvm_cross_${cross_elf}_install=/usr/bin/install -m 700 \"\$cross_dir/$cross_elf\" \"\$cross_dir/$cross_elf.run\""
+      )
+    done
+    guest_cmds+=(
+      'llvm_cross_gnu_c_run="$cross_dir/clang-hello.run" 1.25 3.5 >"$cross_dir/gnu-c.marker" && test -s "$cross_dir/gnu-c.marker"'
+      'llvm_cross_driver_c_run="$cross_dir/driver-hello.run" 1.25 3.5 >"$cross_dir/driver-c.marker" && test -s "$cross_dir/driver-c.marker"'
+      'llvm_cross_cxx_run="$cross_dir/cxx-hello.run" x >"$cross_dir/cxx.marker" && test -s "$cross_dir/cxx.marker"'
+      'llvm_cross_lld_run="$cross_dir/lld-int.run" 42 >"$cross_dir/lld.marker" && test -s "$cross_dir/lld.marker"'
+      'llvm_cross_clang_lld_run="$cross_dir/clang-lld-int.run" 42 >"$cross_dir/clang-lld.marker" && test -s "$cross_dir/clang-lld.marker"'
+      'llvm_cross_cleanup=(cd /usr && /usr/bin/find "${cross_dir##*/}" -delete && test ! -e "${cross_dir##*/}")'
+    )
+    log_pass "cross-run host builds: gnu-c driver-c cxx-gnu lld-int clang-lld-int"
+  fi
+
+  # Pass guest commands via --cmd-file (JSON), not --cmd argv: five
+  # base64 payloads exceed ARG_MAX as argv entries (both to the probe
+  # and to any writer taking them as arguments). Serialize the
+  # NAME=COMMAND lines through a temp file instead: bash appends TSV
+  # lines (name TAB command; control bytes escaped, see below),
+  # then a tiny python step converts TSV to the probe's JSON format.
+  probe_cmdtsv="$(mktemp "${TMPDIR:-/tmp}/llvm-gate-cmds.XXXXXX.tsv")"
+  probe_cmdfile="${probe_cmdtsv%.tsv}.json"
+  # Cleanup for both temp sets rides the RETURN traps above
+  # (probe trap armed at function entry covers CROSS_RUN=0 too).
+  local guest_c guest_esc
+  for guest_c in "${guest_cmds[@]}"; do
+    guest_esc="${guest_c#*=}"
+    guest_esc="${guest_esc//\\/$'\x03'}"
+    guest_esc="${guest_esc//$'\t'/$'\x02'}"
+    guest_esc="${guest_esc//$'\n'/$'\x01'}"
+    printf '%s\t%s\n' "${guest_c%%=*}" "$guest_esc" >>"$probe_cmdtsv"
+  done
+  python3 - "$probe_cmdtsv" "$probe_cmdfile" <<'PY'
+import json, sys
+cmds = []
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for line in fh:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        name, sep, command = line.partition("\t")
+        if not sep:
+            raise SystemExit(f"bad guest cmd line: {line!r}")
+        command = command.replace("\x01", "\n").replace("\x02", "\t").replace("\x03", "\\")
+        cmds.append([name, command])
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(cmds, fh)
+PY
   if python3 "$RUNTIME_PROBE" \
     --qemu-script "$QEMU_SCRIPT" \
     --kernel "$kern" \
@@ -694,20 +1077,7 @@ run_guest_layer() {
     --cmd-timeout "$CMD_TIMEOUT" \
     --require-disk-node \
     --only-custom-cmds \
-    --cmd 'prepare_usr_umount=/bin/umount /usr >/dev/null 2>&1 || true' \
-    --cmd 'prepare_usr_mount_stage1=[ -x /usr/bin/clang ] || /bin/mount -t ext2 /dev/c0d0p2 /usr' \
-    --cmd 'prepare_usr_mount_stage2=[ -x /usr/bin/clang ] || /bin/mount -t ext2 /dev/c0d1p2 /usr || true' \
-    --cmd 'prepare_usr_check=/bin/mount | /bin/grep /usr >/dev/null || (/bin/mount; false)' \
-    --cmd 'llvm_clang_detect=test -x /usr/bin/clang' \
-    --cmd 'llvm_clangxx_detect=test -e /usr/bin/clang++' \
-    --cmd 'llvm_clang_version=/usr/bin/clang --version >/usr/lt_ver.txt && test -s /usr/lt_ver.txt' \
-    --cmd 'llvm_cc_is_gcc=test -x /usr/bin/gcc || test -x /usr/bin/cc' \
-    --cmd 'llvm_src_prep=printf "int add(int a,int b){return a+b;}\n" >/usr/lt.c' \
-    --cmd 'llvm_syntax=/usr/bin/clang -ffreestanding -nostdinc -fsyntax-only /usr/lt.c' \
-    --cmd 'llvm_macros=/usr/bin/clang -ffreestanding -nostdinc -dM -E -x c /dev/null >/usr/lt_m.h' \
-    --cmd 'llvm_macros_riscv=grep __riscv /usr/lt_m.h >/dev/null' \
-    --cmd 'llvm_emit_ir=/usr/bin/clang -ffreestanding -nostdinc -emit-llvm -S /usr/lt.c -o /usr/lt.ll >/usr/lt_ir.err 2>&1 || true' \
-    --cmd 'llvm_emit_ir_ok=test -s /usr/lt.ll || grep -Ei "target" /usr/lt_ir.err >/dev/null'; then
+    --cmd-file "$probe_cmdfile" ; then
     log_pass "guest clang QEMU smoke"
   else
     rc=$?
@@ -806,7 +1176,7 @@ if want_mode guest; then
   run_guest_layer
 fi
 
-echo "[llvm-gate] summary: passed=${passed} failed=${failed} skipped=${skipped}"
+echo "[llvm-gate] summary: passed=${passed} failed=${failed} skipped=${skipped} known=${known}"
 
 if [ "$failed" -ne 0 ]; then
   exit 1

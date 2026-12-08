@@ -738,7 +738,7 @@ run_guest_layer() {
   )
 
   # Opt-in LLVM_GATE_CROSS_RUN=1: run the real host cross toolchain here
-  # (NOT the guest 3.6.1 clang, which has no RISC-V backend). Four
+  # (NOT the guest 3.6.1 clang, which has no RISC-V backend). Five
   # payloads are built on the host and run on this same guest boot:
   #   gnu-c    clang -c (lp64d) -> MINIX GNU gcc/GNU ld link
   #   driver-c clang driver link via GNU ld (-fuse-ld=bfd,
@@ -747,12 +747,10 @@ run_guest_layer() {
   #            MINIX GNU gcc link (GNU ld 2.23.2 cannot read clang's
   #            R_RISCV_SUB32 (0x39) reloc in default eh_frame; suppression avoids it)
   #   lld-int  clang -c (-mabi=lp64, integer probe) -> explicit LLD link
-  #            AND clang -fuse-ld=lld link (same two-pass _gp recipe)
-  # cxx-gnu scope is exactly this no-STL probe: codegen/class/template
-  # ABI plus GNU gcc linking. It does NOT validate libstdc++, STL
-  # headers/containers, exceptions or RTTI (the packaged sysroot does
-  # ship libstdc++ -- workflow step 14 requires it -- but no cross-run
-  # probe consumes STL). The probe declares its tiny C surface itself.
+  #            AND clang -fuse-ld=lld link (single-pass _gp=ADDR(.sdata)+0x800;
+  #            driver form reads _gp back from the explicit output)
+  # cxx-gnu scope: this no-STL probe only (see header). The probe
+  # declares its tiny C surface itself.
   # KNOWN limits, reported (never counted as PASS):
   #   * bare clang --sysroot link: clang treats riscv64-elf32-minix as
   #     baremetal (LLD, -Bstatic, baremetal -L paths, -lc -lm -lgcc,
@@ -762,7 +760,7 @@ run_guest_layer() {
   #     no LLD flag relaxes it). FP code also cannot reuse the lp64/
   #     LLD recipe against the lp64d libc. LLD needs --image-base
   #     0x800000, --no-dynamic-linker, -z norelro, --build-id=none and
-  #     a two-pass _gp (see lld_gp_for); default LLD output exceeds
+  #     a single-pass _gp=ADDR(.sdata)+0x800 (see lld_gp_for); default LLD output exceeds
   #     MINIX libexec's 512-byte phdr window (exec_elf.c SECTOR_SIZE).
   if [ "${LLVM_GATE_CROSS_RUN:-0}" = "1" ]; then
     local cross_tooldir cross_clang cross_clangxx cross_gcc cross_lld cross_readelf

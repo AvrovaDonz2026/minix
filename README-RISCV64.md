@@ -880,11 +880,9 @@ LLVM_GATE_CROSS_RUN=1 ./minix/tests/riscv64/run_tests.sh llvm
   每种仅检查零退出码与 stdout 非空（不检查精确输出）。
   已知限制以 `KNOWN` 行报告、永不计 PASS：bare `clang --sysroot`
   链接走 baremetal 路径（`unable to find library -lc/-lm/-lgcc`）；
-  LLD 链接 lp64d 对象报 floating-point ABI 不一致；cxx-gnu 仅验证无 STL 的 codegen/类/模板 ABI 与 GNU gcc 链接，
-  不验证 libstdc++/STL/异常/RTTI（打包 sysroot 含 libstdc++，但跨运行
-  probe 不消费 STL）。
+  LLD 链接 lp64d 对象报 floating-point ABI 不一致。
   LLD 还需 `--image-base=0x800000`、`--no-dynamic-linker`、
-  `-z norelro`、`--build-id=none` 与两遍 `_gp`，因为默认 LLD 输出
+  `-z norelro`、`--build-id=none` 与单遍 `_gp=ADDR(.sdata)+0x800`，因为默认 LLD 输出
   超出 MINIX libexec 的 512 字节 phdr 窗口。链接不用 guest 内
   `/usr/bin/cc`。
 - 详见 `issue.md` `#42`。

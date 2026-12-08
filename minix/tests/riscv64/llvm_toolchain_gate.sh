@@ -796,7 +796,9 @@ run_guest_layer() {
       log_fail "LLVM_GATE_CROSS_RUN=1: mktemp failed"
       return 0
     fi
-    trap 'rm -rf "$cross_src"; trap - RETURN' RETURN
+    local probe_cmdtsv="" probe_cmdfile=""
+    # shellcheck disable=SC2064
+    trap 'rm -rf "$cross_src"; rm -f "$probe_cmdtsv" "$probe_cmdfile"; trap - RETURN' RETURN
     cross_gnubin="$cross_src/gnubin"
     mkdir -p "$cross_gnubin"
     ln -s "$(find_host_bin "$cross_tooldir" riscv64-elf32-minix-ld)" "$cross_gnubin/ld"
@@ -1014,13 +1016,11 @@ EOF
   # base64 payloads exceed ARG_MAX as argv entries (both to the probe
   # and to any writer taking them as arguments). Serialize the
   # NAME=COMMAND lines through a temp file instead: bash appends TSV
-  # lines (name TAB command; commands are single-line by construction),
+  # lines (name TAB command; control bytes escaped, see below),
   # then a tiny python step converts TSV to the probe's JSON format.
-  local probe_cmdtsv="" probe_cmdfile=""
   probe_cmdtsv="$(mktemp "${TMPDIR:-/tmp}/llvm-gate-cmds.XXXXXX.tsv")"
   probe_cmdfile="${probe_cmdtsv%.tsv}.json"
-  # shellcheck disable=SC2064
-  trap 'rm -f "$probe_cmdtsv" "$probe_cmdfile"; trap - RETURN' RETURN
+  # Cleanup for both temp sets rides the RETURN trap set above.
   local guest_c guest_esc
   for guest_c in "${guest_cmds[@]}"; do
     guest_esc="${guest_c#*=}"

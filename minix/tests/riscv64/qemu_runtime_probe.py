@@ -11,6 +11,7 @@ Boots a kernel, reaches shell prompt, runs a fixed command set, and fails on:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pty
 import re
@@ -179,6 +180,10 @@ def main() -> int:
         help="run only custom --cmd checks and skip default meminfo/ps/srv checks",
     )
     parser.add_argument(
+        "--cmd-file",
+        help="JSON file with a list of [NAME, COMMAND] pairs appended after --cmd entries",
+    )
+    parser.add_argument(
         "--network",
         action="store_true",
         help="enable QEMU user networking (-n); default NET_HOSTFWD=none",
@@ -302,6 +307,17 @@ def main() -> int:
                 log(f"Invalid --cmd (empty name or command): {raw}")
                 return 1
             commands.append((name, command))
+
+        if args.cmd_file:
+            try:
+                with open(args.cmd_file, encoding="utf-8") as fh:
+                    file_cmds = json.load(fh)
+            except (OSError, ValueError) as exc:
+                log(f"Invalid --cmd-file {args.cmd_file}: {exc}")
+                return 1
+            for entry in file_cmds:
+                name, command = entry
+                commands.append((str(name), str(command)))
 
         if not commands:
             log("SKIP: no runtime commands configured")

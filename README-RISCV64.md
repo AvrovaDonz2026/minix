@@ -870,16 +870,19 @@ LLVM_GATE_CROSS_RUN=1 ./minix/tests/riscv64/run_tests.sh llvm
 - LLVM packaging 在真实 QEMU 启动里验证 hosted 交叉链路
   （`LLVM_GATE_CROSS_RUN=1`）：同一启动内构建并运行五种 payload：
   `gnu-c`（Clang `-c` -> GNU gcc/GNU ld，校验 `strtod`/`strtold`）、
-  `driver-c`（clang driver 经 GNU ld 直接链接，`-fuse-ld=bfd` +
-  `-nostdlib` 显式 crt）、`cxx-gnu`（clang++ 无 STL 对象 ->
+  `driver-c`（clang driver 经 GNU ld 链接，`-fuse-ld=bfd` +
+  `-nostdlib` 显式 CRT/库；不是默认 hosted 自动探测）、
+  `cxx-gnu`（clang++ 无 STL 对象，仅验证 codegen/类/模板 ABI，
+  不验证 libstdc++/异常/RTTI/STL ->
   GNU gcc 链接；`-fno-exceptions -fno-rtti` 避开 GNU ld 2.23.2
-  不识别的 clang eh_frame 重定位）、`lld-int`（显式 LLD 两遍 `_gp`
+  不识别的 clang eh_frame 中 R_RISCV_SUB32 (0x39) 重定位）、`lld-int`（显式 LLD 单遍 `_gp=ADDR(.sdata)+0x800`
   链接整数 probe）与 `clang-lld-int`（`clang -fuse-ld=lld` 同配方）。
   每种仅检查零退出码与 stdout 非空（不检查精确输出）。
   已知限制以 `KNOWN` 行报告、永不计 PASS：bare `clang --sysroot`
   链接走 baremetal 路径（`unable to find library -lc/-lm/-lgcc`）；
-  LLD 链接 lp64d 对象报 floating-point ABI 不一致；宿主 STL 未验证
-  （sysroot 无可用交叉 libstdc++ 头文件/归档供 clang++/g++ 使用）。
+  LLD 链接 lp64d 对象报 floating-point ABI 不一致；cxx-gnu 仅验证无 STL 的 codegen/类/模板 ABI 与 GNU gcc 链接，
+  不验证 libstdc++/STL/异常/RTTI（打包 sysroot 含 libstdc++，但跨运行
+  probe 不消费 STL）。
   LLD 还需 `--image-base=0x800000`、`--no-dynamic-linker`、
   `-z norelro`、`--build-id=none` 与两遍 `_gp`，因为默认 LLD 输出
   超出 MINIX libexec 的 512 字节 phdr 窗口。链接不用 guest 内

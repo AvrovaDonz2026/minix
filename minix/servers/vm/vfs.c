@@ -28,8 +28,8 @@
 #include "region.h"
 #include "sanitycheck.h"
 
-/* riscv64 LP64 messages are 80 bytes (IPC size asserts disabled there);
- * mmap passes sizeof(message) as statelen. */
+/* STATELEN tracks sizeof(message); mmap passes a full message as
+ * its queued state, so the buffer must hold a whole message. */
 #define STATELEN	((int)sizeof(message))
 
 static struct vfs_request_node {
